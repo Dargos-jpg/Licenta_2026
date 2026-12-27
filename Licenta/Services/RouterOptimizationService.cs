@@ -1,6 +1,3 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
 using System.Windows;
 using System.Windows.Ink;
 using System.Windows.Media;
@@ -10,21 +7,41 @@ using WifiSignalOptimizer.Models;
 namespace WifiSignalOptimizer.Services;
 
 /// <summary>
+/// result of the environment calibration (step 2 of the optimization).
+/// </summary>
+public sealed record CalibrationResult(
+    double TxPowerDbm,        // calibrated transmit power of the router
+    double PathLossExponent,  // calibrated LDPL exponent n (how "absorbent" the home is)
+    double MeanAbsErrorDb,    // average |measured - simulated| after calibration
+    int    PointsUsed,        // measurements used in the fit
+    bool   ExponentFitted);   // false = too few / too clustered points, only TX was fitted
+
+/// <summary>
 /// router position optimization service.
 /// uses Log-Distance Path Loss + raycasting through drawn walls and obstacles.
-/// physical parameters automatically adapt to the frequency band (2.4 / 5 / 6 GHz).
+///
+/// pipeline (v2.2, constraints and band choice in v2.4):
+///   1. locate the current router  -> the Router placed by the user, or estimated from measurements
+///   2. calibrate the environment  -> TX power + path loss exponent n (least squares on measurements)
+///   3. optimize the position      -> hierarchical grid search on the calibrated model
+///                                    (or only the possible spots marked by the user, inside the relocation limit)
+///
+/// before v2.2 the measurements were used inside the score itself (30% "consistency with
+/// measurements"). that term rewards the position that best explains the measured signals,
+/// i.e. the place where the router already is, so the "optimal" position was pulled back
+/// towards the current router. now the measurements only teach the model (steps 1-2).
+///
+/// v2.9 adds step 2a, the local measurement correction (RouterOptimizationService.Correction.cs):
+/// where the calibrated model is off at a measured point, part of that error is kept around the point
+/// for every simulated position, so the search no longer sees only the geometry of the home.
 /// </summary>
-public class RouterOptimizationService
+public partial class RouterOptimizationService
 {
-    // WiFi physical parameters, adapted per band
-    private double _frequencyGHz    = 2.4;
-    private double _txPowerDbm      = 20.0;
-    private double _pathLossExp     = 3.0;   // 2.4 GHz indoor
-    private double _wallPenaltyDbm  = 10.0;  // 2.4 GHz: good penetration
-    private string _bandLabel       = "2.4 GHz";
-
-    private const double REFERENCE_DISTANCE_M = 1.0;
-    private const double SHADOWING_STD_DEV    = 8.0;
+    // WiFi physical parameters, adapted per band (and calibrated in step 2)
+    private BandProfile _profile    = PropagationModel.Band24;
+    private double _txPowerDbm      = PropagationModel.Band24.DefaultTxDbm;
+    private double _pathLossExp     = PropagationModel.Band24.PathLossExponent;
+    private string _bandLabel       = "2.4 GHz (WiFi 6)";
 
     // algorithm parameters — hierarchical grid search (coarse → fine)
     private const int    COARSE_STEP           = 40;  // phase 1: wide scan
@@ -34,209 +51,662 @@ public class RouterOptimizationService
     private const double EDGE_PENALTY_DISTANCE = 50.0;
     private const double CORNER_PENALTY_RADIUS = 80.0;
 
-    // multi-criteria weights
-    private const double WEIGHT_MIN_SIGNAL  = 0.5;
-    private const double WEIGHT_UNIFORMITY  = 0.3;
-    private const double WEIGHT_POSITION    = 0.2;
+    // multi-criteria weights (the measurement-fit term was removed in v2.2, see class summary)
+    private const double WEIGHT_MIN_SIGNAL  = 0.50;
+    private const double WEIGHT_UNIFORMITY  = 0.35;
+    private const double WEIGHT_POSITION    = 0.15;
+
+    // router localization grid (step 1)
+    private const int LOCATE_COARSE_STEP = 20;
+    private const int LOCATE_FINE_STEP   = 4;
+    private const int LOCATE_FINE_RADIUS = 30;
+
+    // realistic physical limits for the calibration
+    private const double MIN_TX = 10.0, MAX_TX = 33.0;
+    private const double MIN_N  = 2.0,  MAX_N  = 5.0;
 
     // indicates whether the simulation should use WiFi 7 MLO (Multi-Link Operation)
     // in MLO mode, the combined 2.4 + 5 + 6 GHz coverage is simulated simultaneously.
     private bool _isMlo = false;
+    private const double MLO_TX_5_6_GHZ = 26.0; // WiFi 7 allows up to 26 dBm (4x4 MIMO, 320 MHz)
 
-    // realistic maximum coverage range of the router (in meters).
-    // beyond this distance the signal becomes negligible, a hard cutoff is applied.
-    // values calibrated against typical indoor 802.11 specifications:
-    //   2.4 GHz -> 28 m, 5 GHz -> 18 m, 6 GHz -> 10 m, WiFi 7 MLO -> 30 m
-    private double _maxRangeM = 28.0;
+    // v2.10: false until CalibrateModel learned TX and n from measurements (prediction mode otherwise)
+    private bool _isCalibrated = false;
 
     /// <summary>
-    /// configures the physical parameters based on the WiFi channel.
+    /// typical error of the uncalibrated model (prediction mode, v2.10), shown to the user: the σ of the
+    /// log-normal shadowing the model assumes. on the real apartment data the default 5 GHz model was off
+    /// by 4.5 dB on average, so the value is a cautious one (TEST_RESULTS §13).
+    /// </summary>
+    public const double PredictionTypicalErrorDb = PropagationModel.ShadowingStdDev;
+
+    /// <summary>true after CalibrateModel; false = default band parameters (prediction).</summary>
+    public bool IsCalibrated => _isCalibrated;
+
+    /// <summary>
+    /// configures the physical parameters for the band of the selected network.
     /// attenuation parameters (wall penalty, path loss exponent) are calibrated against
     /// real IEEE 802.11 measurements for residential interior walls (drywall/brick),
     /// not reinforced concrete (the old values of 15-20 dBm/wall were for concrete).
     ///
     /// supported WiFi generations:
-    ///   WiFi 5 (802.11ac)  -> 5 GHz, channels 32-177
-    ///   WiFi 6 (802.11ax)  -> 2.4 / 5 GHz, channels 1-177
-    ///   WiFi 6E (802.11ax) -> 6 GHz, channels 183+
-    ///   WiFi 7 (802.11be)  -> MLO across 2.4 + 5 + 6 GHz simultaneously (enabled via ConfigureWifi7)
+    ///   WiFi 5 (802.11ac)  -> 5 GHz
+    ///   WiFi 6 (802.11ax)  -> 2.4 / 5 GHz
+    ///   WiFi 6E (802.11ax) -> 6 GHz
+    ///   WiFi 7 (802.11be)  -> MLO across 2.4 + 5 + 6 GHz simultaneously (useWifi7Mlo = true)
     ///   WiFi 8 (802.11bn)  -> draft, ~2028, not yet supported
     /// </summary>
-    public string Configure(int channel)
+    public string Configure(WifiBand band, bool useWifi7Mlo = false)
     {
-        _isMlo = false; // reset MLO by default
+        _profile     = PropagationModel.ProfileFor(band);
+        _txPowerDbm  = _profile.DefaultTxDbm;
+        _pathLossExp = _profile.PathLossExponent;
+        _isMlo       = useWifi7Mlo;
+        _correctionGrid = null; // the measurement correction belongs to the previous configuration
+        _isCalibrated   = false;
 
-        if (channel >= 32 && channel <= 177)
-        {
-            // 5 GHz - WiFi 5/6/7
-            // path loss exponent 3.3 = typical residential (IEEE 802.11-2020 table B.3)
-            // wall penalty 8 dBm = interior drywall/brick wall @ 5 GHz
-            // (reinforced concrete would be 15-20 dBm, but apartments have light interior walls)
-            _frequencyGHz   = 5.0;
-            _txPowerDbm     = 23.0;
-            _pathLossExp    = 3.3;
-            _wallPenaltyDbm = 8.0;
-            _maxRangeM      = 18.0;
-            _bandLabel      = "5 GHz (WiFi 6)";
-        }
-        else if (channel > 177)
-        {
-            // 6 GHz - WiFi 6E/7
-            // path loss exponent 3.7, wall penalty 12 dBm (short wave, more easily blocked)
-            _frequencyGHz   = 6.0;
-            _txPowerDbm     = 23.0;
-            _pathLossExp    = 3.7;
-            _wallPenaltyDbm = 12.0;
-            _maxRangeM      = 10.0;
-            _bandLabel      = "6 GHz (WiFi 6E/7)";
-        }
-        else
-        {
-            // 2.4 GHz - WiFi 4/5/6/7
-            // path loss exponent 2.8, wall penalty 5 dBm (good penetration at low frequency)
-            _frequencyGHz   = 2.4;
-            _txPowerDbm     = 20.0;
-            _pathLossExp    = 2.8;
-            _wallPenaltyDbm = 5.0;
-            _maxRangeM      = 28.0;
-            _bandLabel      = "2.4 GHz (WiFi 6)";
-        }
+        _bandLabel = useWifi7Mlo
+            ? "WiFi 7 MLO (2.4+5+6 GHz)"
+            : band switch
+            {
+                WifiBand.Band5 => "5 GHz (WiFi 6)",
+                WifiBand.Band6 => "6 GHz (WiFi 6E/7)",
+                _              => "2.4 GHz (WiFi 6)"
+            };
+
         return _bandLabel;
     }
 
-    /// <summary>
-    /// enables WiFi 7 MLO (Multi-Link Operation) mode.
-    /// IEEE 802.11be: the router transmits simultaneously on 2.4 + 5 + 6 GHz;
-    /// the client receives the best signal from any band at each point.
-    /// GenerateOptimizedHeatmap will compute max(signal_2.4, signal_5, signal_6) per pixel.
-    /// </summary>
-    public void ConfigureWifi7Mlo()
-    {
-        // set the 5 GHz parameters as the primary band (most used by WiFi 7)
-        _frequencyGHz   = 5.0;
-        _txPowerDbm     = 26.0; // WiFi 7 allows up to 26 dBm (4x4 MIMO, 320 MHz)
-        _pathLossExp    = 3.3;
-        _wallPenaltyDbm = 8.0;
-        _isMlo          = true;
-        _maxRangeM      = 30.0;
-        _bandLabel      = "WiFi 7 MLO (2.4+5+6 GHz)";
-    }
+    public string BandLabel        => _bandLabel;
+    public bool   IsMlo            => _isMlo;
+    public double TxPowerDbm       => _txPowerDbm;
+    public double PathLossExponent => _pathLossExp;
 
-    public string BandLabel => _bandLabel;
-    public bool   IsMlo     => _isMlo;
+    // step 1: locate the current router
 
     /// <summary>
-    /// calibrates the router's transmit power (TX power) based on real measurements.
-    /// inverts the Log-Distance Path Loss model: TX = MeasuredSignal + PathLoss + Shadowing.
-    /// this way, a network at -54 dBm will simulate better than one at -68 dBm, regardless of band.
+    /// picks the current router position used for calibration:
+    ///   1. if the user placed one or more Router elements -> the one that best explains the measurements
+    ///   2. otherwise -> estimated from the measurements (needs at least 3 points)
+    /// returns null when there is not enough information; calibration is then skipped.
     /// </summary>
-    public double CalibrateTxPower(
-        Point routerPos,
-        List<SurveyPoint> surveys,
-        string? targetSSID,
+    public (Point Position, bool IsEstimated)? LocateCurrentRouter(
+        IReadOnlyList<MapElement> elements,
+        IReadOnlyList<(Point Pos, int Signal)> measurements,
+        StrokeCollection drawnWalls,
+        double mapWidth, double mapHeight,
         double pixelsPerMeter)
     {
-        if (string.IsNullOrEmpty(targetSSID) || surveys == null || surveys.Count == 0)
-            return _txPowerDbm; // keep the default value
+        double ppm = PropagationModel.NormalizeScale(pixelsPerMeter);
+        var wallSegments = PropagationModel.ExtractWallSegments(drawnWalls);
+        var obstacles = elements.Where(e => e.Type != ElementType.Router).ToList();
 
-        double wavelength = 3e8 / (_frequencyGHz * 1e9);
-        double pl_d0      = 20 * Math.Log10(4 * Math.PI * REFERENCE_DISTANCE_M / wavelength);
+        // 1. routers placed by the user (MapElement.X/Y is the top-left corner of the 40px icon)
+        var placed = elements
+            .Where(e => e.Type == ElementType.Router)
+            .Select(e => new Point(e.X + PropagationModel.ObstacleRadiusPx, e.Y + PropagationModel.ObstacleRadiusPx))
+            .ToList();
 
-        double txSum   = 0;
-        int    txCount = 0;
+        if (placed.Count == 1)
+            return (placed[0], false);
 
-        foreach (var sp in surveys)
+        if (placed.Count > 1)
         {
-            // look up the measured signal for the selected network at this point
-            int? measured = sp.DetectedNetworks
-                .FirstOrDefault(n => n.SSID == targetSSID)
-                ?.SignalStrength;
-
-            if (measured == null) continue;
-
-            double distPx = Distance(routerPos, new Point(sp.X, sp.Y));
-            if (distPx < 5.0) continue; // too close, unreliable
-
-            double distM = Math.Max(distPx / pixelsPerMeter, REFERENCE_DISTANCE_M);
-            double pathLoss = pl_d0 + 10 * _pathLossExp * Math.Log10(distM / REFERENCE_DISTANCE_M);
-
-            // estimated TX from the inverted model: TX = S_measured + PL + shadowing
-            double estimatedTx = measured.Value + pathLoss + (SHADOWING_STD_DEV / 2.0);
-            txSum   += estimatedTx;
-            txCount++;
+            if (measurements.Count == 0) return (placed[0], false);
+            var best = placed.OrderBy(p => FitError(p, measurements, obstacles, wallSegments, ppm)).First();
+            return (best, false);
         }
 
-        if (txCount > 0)
+        // 2. no router on the map: estimate it from the measurements
+        if (measurements.Count < 3) return null;
+
+        Point bestPos = measurements[0].Pos;
+        double bestErr = double.MaxValue;
+
+        // the router is inside the home: the outline of the drawn walls (+ the survey points),
+        // or, without walls, the survey points + 3 m. before v2.10 the whole map was searched, and
+        // nearly flat measurements (all points "at the same distance") were best explained by a router
+        // far outside the home, e.g. 23 m away at the edge of the map (BUG-2026-041)
+        var (minX, minY, maxX, maxY) = LocateBounds(measurements, wallSegments, mapWidth, mapHeight, ppm);
+
+        // coarse pass over the home
+        for (double x = minX; x <= maxX; x += LOCATE_COARSE_STEP)
+        for (double y = minY; y <= maxY; y += LOCATE_COARSE_STEP)
         {
-            double calibrated = txSum / txCount;
-            // clamp to a realistic physical range for WiFi routers: 10-33 dBm
-            _txPowerDbm = Math.Clamp(calibrated, 10.0, 33.0);
+            var c = new Point(x, y);
+            double err = FitError(c, measurements, obstacles, wallSegments, ppm);
+            if (err < bestErr) { bestErr = err; bestPos = c; }
         }
 
-        return _txPowerDbm;
+        // fine pass around the coarse winner
+        var center = bestPos;
+        for (double x = center.X - LOCATE_FINE_RADIUS; x <= center.X + LOCATE_FINE_RADIUS; x += LOCATE_FINE_STEP)
+        for (double y = center.Y - LOCATE_FINE_RADIUS; y <= center.Y + LOCATE_FINE_RADIUS; y += LOCATE_FINE_STEP)
+        {
+            if (x < minX || y < minY || x > maxX || y > maxY) continue;
+            var c = new Point(x, y);
+            double err = FitError(c, measurements, obstacles, wallSegments, ppm);
+            if (err < bestErr) { bestErr = err; bestPos = c; }
+        }
+
+        return (bestPos, true);
     }
 
     /// <summary>
-    /// finds the optimal position for the router.
-    /// if targetSSID is provided, the score also factors in consistency with real measurements,
-    /// the candidate that best "explains" the measured signals wins.
-    /// with more dense measured points (e.g. JCn4 with 18 points), the position will be more precise.
+    /// where the current router can be (v2.10): the outline of the drawn walls extended to the survey
+    /// points, or the survey points + 3 m without walls; always clamped to the map.
+    /// </summary>
+    private static (double MinX, double MinY, double MaxX, double MaxY) LocateBounds(
+        IReadOnlyList<(Point Pos, int Signal)> measurements,
+        List<WallSegment> wallSegments,
+        double mapWidth, double mapHeight,
+        double ppm)
+    {
+        double minX = measurements.Min(m => m.Pos.X), maxX = measurements.Max(m => m.Pos.X);
+        double minY = measurements.Min(m => m.Pos.Y), maxY = measurements.Max(m => m.Pos.Y);
+
+        if (PropagationModel.HouseBounds(wallSegments, ppm) is { } h)
+        {
+            minX = Math.Min(minX, h.MinX); maxX = Math.Max(maxX, h.MaxX);
+            minY = Math.Min(minY, h.MinY); maxY = Math.Max(maxY, h.MaxY);
+        }
+        else
+        {
+            double margin = 3 * ppm;
+            minX -= margin; maxX += margin;
+            minY -= margin; maxY += margin;
+        }
+
+        return (Math.Max(0, minX), Math.Max(0, minY), Math.Min(mapWidth, maxX), Math.Min(mapHeight, maxY));
+    }
+
+    /// <summary>
+    /// how well a router at `routerPos` explains the measurements, independent of its TX power:
+    /// residual_i = measured_i + losses_i (= the TX that would explain point i);
+    /// the best TX is their mean, and the error is the mean absolute deviation from it.
+    /// </summary>
+    private double FitError(
+        Point routerPos,
+        IReadOnlyList<(Point Pos, int Signal)> measurements,
+        List<MapElement> obstacles,
+        List<WallSegment> wallSegments,
+        double ppm)
+    {
+        Span<double> residuals = measurements.Count <= 256
+            ? stackalloc double[measurements.Count]
+            : new double[measurements.Count];
+
+        double sum = 0;
+        for (int i = 0; i < measurements.Count; i++)
+        {
+            var (pos, measured) = measurements[i];
+            double losses = TotalLoss(routerPos, pos, obstacles, wallSegments, ppm,
+                                      _profile.FrequencyGHz, _profile.PathLossExponent, _profile.WallPenaltyDb);
+            residuals[i] = measured + losses;
+            sum += residuals[i];
+        }
+
+        double tx = sum / measurements.Count;
+        double err = 0;
+        for (int i = 0; i < measurements.Count; i++)
+            err += Math.Abs(residuals[i] - tx);
+
+        return err / measurements.Count;
+    }
+
+    // step 2: calibrate the environment
+
+    /// <summary>
+    /// calibrates the router's transmit power (TX) and the path loss exponent (n) from real measurements.
+    /// the LDPL model is linear in TX and n:
+    ///   measured_i = TX - PL(d0) - 10·n·log10(d_i) - walls_i - obstacles_i - σ/2
+    ///   =>  y_i = measured_i + PL(d0) + walls_i + obstacles_i + σ/2 = TX - n·x_i,  x_i = 10·log10(d_i)
+    /// so ordinary least squares on (x_i, y_i) gives slope = -n and intercept = TX.
+    /// with fewer than 3 points, or points all at a similar distance, only TX is fitted.
+    /// this way, a network at -54 dBm will simulate better than one at -68 dBm, regardless of band.
+    /// </summary>
+    public CalibrationResult CalibrateModel(
+        Point routerPos,
+        IReadOnlyList<(Point Pos, int Signal)> measurements,
+        IReadOnlyList<MapElement> elements,
+        StrokeCollection drawnWalls,
+        double pixelsPerMeter)
+    {
+        double ppm = PropagationModel.NormalizeScale(pixelsPerMeter);
+        var wallSegments = PropagationModel.ExtractWallSegments(drawnWalls);
+        var obstacles = elements.Where(e => e.Type != ElementType.Router).ToList();
+
+        double wavelength = 3e8 / (_profile.FrequencyGHz * 1e9);
+        double pl_d0 = 20 * Math.Log10(4 * Math.PI * PropagationModel.ReferenceDistanceM / wavelength);
+
+        // 1. build the (x_i, y_i) pairs
+        var xs = new List<double>();
+        var ys = new List<double>();
+        foreach (var (pos, measured) in measurements)
+        {
+            double distPx = Distance(routerPos, pos);
+            if (distPx < 5.0) continue; // too close, unreliable
+
+            double distM = Math.Max(distPx / ppm, PropagationModel.ReferenceDistanceM);
+            var (attenuation, _) = PropagationModel.PathAttenuation(
+                routerPos.X, routerPos.Y, pos.X, pos.Y, obstacles, wallSegments, _profile.WallPenaltyDb);
+
+            xs.Add(10 * Math.Log10(distM / PropagationModel.ReferenceDistanceM));
+            ys.Add(measured + pl_d0 + attenuation + PropagationModel.ShadowingStdDev / 2.0);
+        }
+
+        if (xs.Count == 0)
+            return new CalibrationResult(_txPowerDbm, _pathLossExp, double.NaN, 0, false);
+
+        // 2. least squares fit of n (only if the distances are spread enough)
+        double meanX = xs.Average(), meanY = ys.Average();
+        double sxx = 0, sxy = 0;
+        for (int i = 0; i < xs.Count; i++)
+        {
+            sxx += (xs[i] - meanX) * (xs[i] - meanX);
+            sxy += (xs[i] - meanX) * (ys[i] - meanY);
+        }
+
+        bool fitExponent = xs.Count >= 3 && sxx / xs.Count > 1.0; // spread of at least ~1 dB in 10·log10(d)
+        double n = fitExponent
+            ? Math.Clamp(-sxy / sxx, MIN_N, MAX_N)
+            : _profile.PathLossExponent;
+
+        // 3. TX for the chosen n (intercept), clamped to a realistic range for WiFi routers: 10-33 dBm
+        double tx = Math.Clamp(meanY + n * meanX, MIN_TX, MAX_TX);
+
+        // 4. remaining error, shown to the user as model accuracy
+        double mae = 0;
+        for (int i = 0; i < xs.Count; i++)
+            mae += Math.Abs((tx - n * xs[i]) - ys[i]);
+        mae /= xs.Count;
+
+        _txPowerDbm  = tx;
+        _isCalibrated = true;
+        _pathLossExp = n;
+
+        return new CalibrationResult(tx, n, mae, xs.Count, fitExponent);
+    }
+
+    /// <summary>
+    /// switches the simulation to another band after calibrating on the measured one (v2.4),
+    /// e.g. measurements on 2.4 GHz but the user wants to plan the 5 GHz coverage.
+    /// the calibration describes the router and the home, not one frequency, so it is carried over
+    /// the same way the WiFi 7 MLO mode does: TX offset (calibrated - default) and n ratio
+    /// (calibrated / default) are applied to the defaults of the target band.
+    /// no effect in MLO mode, which already simulates all bands.
+    /// </summary>
+    public string TransferCalibrationTo(WifiBand targetBand)
+    {
+        if (_isMlo || targetBand == _profile.Band) return _bandLabel;
+
+        // the residuals of the measured band do not hold on another band (walls attenuate differently)
+        _correctionGrid = null;
+
+        double txOffset = _txPowerDbm - _profile.DefaultTxDbm;
+        double nRatio   = _pathLossExp / _profile.PathLossExponent;
+
+        // 1. new band profile (frequency, wall loss, range)
+        var target = PropagationModel.ProfileFor(targetBand);
+        _profile = target;
+
+        // 2. carry over the calibration, within the same physical limits as CalibrateModel
+        _txPowerDbm  = Math.Clamp(target.DefaultTxDbm + txOffset, MIN_TX, MAX_TX);
+        _pathLossExp = Math.Clamp(target.PathLossExponent * nRatio, MIN_N, MAX_N);
+
+        _bandLabel = targetBand switch
+        {
+            WifiBand.Band5 => "5 GHz (WiFi 6)",
+            WifiBand.Band6 => "6 GHz (WiFi 6E/7)",
+            _              => "2.4 GHz (WiFi 6)"
+        };
+        return _bandLabel;
+    }
+
+    // signal model
+
+    /// <summary>
+    /// simulated signal a client gets at `targetPos` for a router at `routerPos`:
+    /// the calibrated model plus the local measurement correction at `targetPos` (v2.9, 0 when inactive).
+    /// used for coverage, scores and heatmaps; out-of-range targets stay at -100 dBm.
+    /// </summary>
+    private double SignalAt(
+        Point routerPos,
+        Point targetPos,
+        List<MapElement> obstacles,
+        List<WallSegment> wallSegments,
+        double ppm)
+    {
+        double s = ModelSignalAt(routerPos, targetPos, obstacles, wallSegments, ppm);
+        return s <= -100 ? s : s + CorrectionAt(targetPos);
+    }
+
+    /// <summary>
+    /// simulated signal at `targetPos` for a router at `routerPos`, using the calibrated model only.
+    /// beyond the realistic range of the band the signal is treated as absent (-100 dBm),
+    /// the same cutoff the optimized heatmap uses, so scoring and drawing agree.
+    /// in WiFi 7 MLO mode the client gets the best of the 3 bands.
+    /// </summary>
+    private double ModelSignalAt(
+        Point routerPos,
+        Point targetPos,
+        List<MapElement> obstacles,
+        List<WallSegment> wallSegments,
+        double ppm)
+    {
+        if (!_isMlo)
+        {
+            if (Distance(routerPos, targetPos) / ppm >= _profile.MaxRangeM) return -100;
+            return _txPowerDbm - TotalLoss(routerPos, targetPos, obstacles, wallSegments, ppm,
+                                           _profile.FrequencyGHz, _pathLossExp, _profile.WallPenaltyDb);
+        }
+
+        // WiFi 7 MLO: simulate all 3 bands and take the maximum.
+        // the calibration (TX offset and n ratio) learned on the selected band is applied to every band,
+        // since it describes the environment (walls, furniture), not one specific frequency.
+        double txOffset = _txPowerDbm - _profile.DefaultTxDbm;
+        double nRatio   = _pathLossExp / _profile.PathLossExponent;
+        double distM    = Distance(routerPos, targetPos) / ppm;
+
+        double best = -100;
+        foreach (var band in new[] { PropagationModel.Band24, PropagationModel.Band5, PropagationModel.Band6 })
+        {
+            if (distM >= band.MaxRangeM) continue;
+            double tx = (band.Band == WifiBand.Band24 ? band.DefaultTxDbm : MLO_TX_5_6_GHZ) + txOffset;
+            double s  = tx - TotalLoss(routerPos, targetPos, obstacles, wallSegments, ppm,
+                                       band.FrequencyGHz, band.PathLossExponent * nRatio, band.WallPenaltyDb);
+            if (s > best) best = s;
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// signal a client gets at `targetPos` when several transmitters exist (mesh nodes, v2.5):
+    /// the client roams to the strongest node, so the signal is the maximum over the nodes.
+    /// Walls = walls crossed from that serving node (statistics).
+    /// </summary>
+    private (double Signal, int Walls) BestSignal(
+        IReadOnlyList<Point> transmitters,
+        Point targetPos,
+        List<MapElement> obstacles,
+        List<WallSegment> wallSegments,
+        double ppm)
+    {
+        double best = double.MinValue;
+        Point  serving = transmitters[0];
+        foreach (var t in transmitters)
+        {
+            double s = SignalAt(t, targetPos, obstacles, wallSegments, ppm);
+            if (s > best) { best = s; serving = t; }
+        }
+
+        var (_, walls) = PropagationModel.PathAttenuation(
+            serving.X, serving.Y, targetPos.X, targetPos.Y, obstacles, wallSegments, _profile.WallPenaltyDb);
+        return (best, walls);
+    }
+
+    /// <summary>
+    /// total loss between router and target: LDPL path loss + walls + obstacles + shadowing margin (σ/2).
+    /// </summary>
+    private static double TotalLoss(
+        Point routerPos,
+        Point targetPos,
+        List<MapElement> obstacles,
+        List<WallSegment> wallSegments,
+        double ppm,
+        double frequencyGHz, double pathLossExp, double wallPenaltyDb)
+    {
+        double distM = Distance(routerPos, targetPos) / ppm;
+
+        // 1. log-distance path loss (the exponent depends on the band / calibration)
+        double pathLoss = PropagationModel.PathLossDb(distM, frequencyGHz, pathLossExp);
+
+        // 2. obstacles (stamps) + drawn walls (full raycasting)
+        var (attenuation, _) = PropagationModel.PathAttenuation(
+            routerPos.X, routerPos.Y, targetPos.X, targetPos.Y, obstacles, wallSegments, wallPenaltyDb);
+
+        // 3. shadowing
+        return pathLoss + attenuation + PropagationModel.ShadowingStdDev / 2.0;
+    }
+
+    // step 3: optimize the position
+
+    /// <summary>
+    /// score of one candidate position, split by criterion (each 0..1).
+    /// Zones is null when the user drew no priority zone.
+    /// </summary>
+    public readonly record struct ScoreBreakdown(
+        double Total, double MinSignal, double Uniformity, double Position, double? Zones);
+
+    /// <summary>
+    /// everything the search needs, prepared once per optimization run.
+    /// </summary>
+    private sealed class SearchContext
+    {
+        public required List<MapElement> Obstacles { get; init; }
+        public required List<WallSegment> WallSegments { get; init; }
+        public required double Ppm { get; init; }
+        public required List<SurveyPoint> SurveyPoints { get; init; }
+        public required List<(Point point, double weight)> EvaluationPoints { get; init; }
+        public required List<(OptimizationZone Zone, List<Point> Samples)> PriorityZones { get; init; }
+        public required List<OptimizationZone> ForbiddenZones { get; init; }
+        public required List<OptimizationZone> AllZones { get; init; }
+        public required int MapWidth { get; init; }
+        public required int MapHeight { get; init; }
+
+        // where router candidates are placed and what "the center of the home" means (v2.10):
+        // the box of the survey points, or the outline of the walls with fewer than 3 points
+        public required (double MinX, double MinY, double MaxX, double MaxY) SearchBounds { get; init; }
+
+        // practical constraints (v2.4)
+        public List<CandidateSpot> Spots { get; init; } = [];
+        public Point?  RelocationCenter { get; init; }   // current router, when a max distance is set
+        public double? MaxRelocationPx  { get; init; }
+        public double? MaxRelocationM   { get; init; }
+
+        // local measurement correction (v2.9)
+        public bool    HasCorrection    { get; init; }
+        public string? CorrectionNote   { get; init; }
+
+        // prediction mode (v2.10): no calibration, the model runs on the default band parameters
+        public bool    IsPrediction     { get; init; }
+    }
+
+    private SearchContext? _ctx;
+
+    /// <summary>
+    /// finds the optimal position for the router on the calibrated model (best of FindTopPositions).
     /// </summary>
     public Point FindOptimalPosition(
-        List<MapElement> obstacles,
+        List<MapElement> elements,
         List<SurveyPoint> surveyPoints,
         StrokeCollection drawnWalls,
         double mapWidth,
         double mapHeight,
         double pixelsPerMeter,
-        string? targetSSID = null)
+        IReadOnlyList<OptimizationZone>? zones = null)
     {
         if (surveyPoints == null || surveyPoints.Count == 0)
             return new Point(mapWidth / 2, mapHeight / 2);
 
-        var wallSegments = ExtractWallSegments(drawnWalls);
+        PrepareSearch(elements, surveyPoints, drawnWalls, mapWidth, mapHeight, pixelsPerMeter, zones);
+        return FindTopPositions(1)[0].Pos;
+    }
 
-        // extract the real measurements for the target network (if an SSID is given)
-        // each element: (point position, real measured signal in dBm)
-        var realMeasurements = string.IsNullOrEmpty(targetSSID)
-            ? null
-            : surveyPoints
-                .Select(sp => (
-                    pos:    new Point(sp.X, sp.Y),
-                    signal: sp.DetectedNetworks
-                                .FirstOrDefault(n => n.SSID == targetSSID)
-                                ?.SignalStrength))
-                .Where(x => x.signal.HasValue)
-                .Select(x => (x.pos, signal: x.signal!.Value))
-                .ToList();
+    /// <summary>
+    /// full customizable optimization (v2.3): the current router (rank 0, if known) followed by up to
+    /// `count` distinct recommended positions (rank 1..N), each with stats, zone results and reasons.
+    /// v2.4: `constraints` limit where the router can go (possible spots, maximum relocation distance).
+    /// </summary>
+    public List<RouterCandidate> Optimize(
+        List<MapElement> elements,
+        List<SurveyPoint> surveyPoints,
+        StrokeCollection drawnWalls,
+        double mapWidth,
+        double mapHeight,
+        double pixelsPerMeter,
+        IReadOnlyList<OptimizationZone>? zones,
+        List<HeatmapPoint>? measuredPoints,
+        Point? currentRouter,
+        int count = 5,
+        OptimizationConstraints? constraints = null)
+    {
+        // v2.10: without survey points the drawn walls describe the home (prediction mode)
+        surveyPoints ??= [];
+        if (!PropagationModel.HasArea(surveyPoints, PropagationModel.ExtractWallSegments(drawnWalls), pixelsPerMeter))
+            throw new InvalidOperationException(
+                "Sunt necesare puncte de măsurare sau pereții casei desenați în schiță pentru optimizare.");
 
-        bool hasMeasurements = realMeasurements?.Count > 0;
+        PrepareSearch(elements, surveyPoints, drawnWalls, mapWidth, mapHeight, pixelsPerMeter, zones,
+                      constraints, currentRouter);
+        var ctx = _ctx!;
 
-        var evaluationPoints = GenerateWeightedEvaluationPoints(surveyPoints, mapWidth, mapHeight);
+        // 1. search the best distinct positions (inside the constraints)
+        var top = FindTopPositions(count);
 
-        // phase 1 — coarse scan (large step, covers entire space quickly)
-        var coarseCandidates = GenerateBoundedCandidateGrid(surveyPoints, mapWidth, mapHeight, COARSE_STEP);
-        var coarseScored = new List<(Point pos, double score)>(coarseCandidates.Count);
-        foreach (var candidate in coarseCandidates)
+        // 2. simulate each position (and the current router, as a reference)
+        var raw = new List<(int Rank, Point Pos, bool IsCurrent, ScoreBreakdown Score, CoverageStats Stats, double Weakest, List<ZoneResult> Zones)>();
+
+        if (currentRouter is Point cur)
+            raw.Add(Simulate(0, [cur], isCurrent: true, ScorePosition(cur, ctx), measuredPoints, ctx));
+
+        for (int i = 0; i < top.Count; i++)
+            raw.Add(Simulate(i + 1, [top[i].Pos], isCurrent: false, top[i].Score, measuredPoints, ctx));
+
+        var best    = raw.First(r => r.Rank == 1);
+        var current = raw.FirstOrDefault(r => r.IsCurrent);
+        bool hasCurrent = currentRouter.HasValue;
+
+        // 3. build the explanations
+        return raw.Select(r =>
         {
-            double score = ScoreCandidate(candidate, evaluationPoints, obstacles, wallSegments,
-                                          pixelsPerMeter, realMeasurements, hasMeasurements,
-                                          surveyPoints, mapWidth, mapHeight);
-            coarseScored.Add((candidate, score));
-        }
+            double? dist = hasCurrent ? Distance(r.Pos, currentRouter!.Value) / ctx.Ppm : null;
+            var spot     = r.IsCurrent ? null : SpotAt(r.Pos, ctx);
+            var reasons  = BuildReasons(r, best, hasCurrent ? current : null, dist, spot, ctx);
 
-        // phase 2 — fine refinement around top-K coarse winners
-        var topCandidates = coarseScored
-            .OrderByDescending(x => x.score)
-            .Take(TOP_K)
-            .Select(x => x.pos)
+            return new RouterCandidate
+            {
+                Rank            = r.Rank,
+                Position        = r.Pos,
+                IsCurrentRouter = r.IsCurrent,
+                Score           = r.Score.Total,
+                MinSignalScore  = r.Score.MinSignal,
+                UniformityScore = r.Score.Uniformity,
+                PositionScore   = r.Score.Position,
+                ZoneScore       = r.Score.Zones,
+                Stats           = r.Stats,
+                WeakestSignal   = r.Weakest,
+                Zones           = r.Zones,
+                DistanceFromCurrentM = r.IsCurrent ? null : dist,
+                Reasons         = reasons,
+                SpotName        = spot?.Name
+            };
+        }).ToList();
+    }
+
+    private void PrepareSearch(
+        List<MapElement> elements,
+        List<SurveyPoint> surveyPoints,
+        StrokeCollection drawnWalls,
+        double mapWidth, double mapHeight,
+        double pixelsPerMeter,
+        IReadOnlyList<OptimizationZone>? zones,
+        OptimizationConstraints? constraints = null,
+        Point? currentRouter = null)
+    {
+        double ppm = PropagationModel.NormalizeScale(pixelsPerMeter);
+        var allZones = zones?.ToList() ?? [];
+        constraints ??= OptimizationConstraints.None;
+
+        // priority zones are sampled on a grid of ~25 points (fewer for small zones)
+        var priority = allZones
+            .Where(z => z.Kind == ZoneKind.Priority && z.Width > 1 && z.Height > 1)
+            .Select(z => (z, PropagationModel.ZoneSamples(z, Math.Max(10.0, Math.Sqrt(z.Width * z.Height / 25.0)))))
             .ToList();
 
-        Point  bestPosition = topCandidates.Count > 0 ? topCandidates[0] : new Point(mapWidth / 2, mapHeight / 2);
-        double bestScore    = coarseScored.Count > 0 ? coarseScored.Max(x => x.score) : double.MinValue;
+        // the relocation limit needs a known current router; without one it is ignored
+        // (MainWindow tells the user in the status bar)
+        bool useRadius = constraints.MaxRelocationM is > 0 && currentRouter.HasValue;
+        var wallSegments = PropagationModel.ExtractWallSegments(drawnWalls);
 
-        foreach (var center in topCandidates)
+        _ctx = new SearchContext
         {
+            Obstacles        = elements.Where(e => e.Type != ElementType.Router).ToList(),
+            WallSegments     = wallSegments,
+            Ppm              = ppm,
+            SurveyPoints     = surveyPoints,
+            EvaluationPoints = GenerateWeightedEvaluationPoints(surveyPoints, allZones, wallSegments, (int)mapWidth, (int)mapHeight, ppm),
+            SearchBounds     = SearchBoundsFor(surveyPoints, wallSegments, mapWidth, mapHeight, ppm),
+            PriorityZones    = priority,
+            ForbiddenZones   = allZones.Where(z => z.Kind == ZoneKind.Forbidden).ToList(),
+            AllZones         = allZones,
+            MapWidth         = (int)mapWidth,
+            MapHeight        = (int)mapHeight,
+            Spots            = constraints.Spots.ToList(),
+            RelocationCenter = useRadius ? currentRouter : null,
+            MaxRelocationPx  = useRadius ? constraints.MaxRelocationM!.Value * ppm : null,
+            MaxRelocationM   = useRadius ? constraints.MaxRelocationM : null,
+            HasCorrection    = HasMeasurementCorrection,
+            CorrectionNote   = HasMeasurementCorrection ? _correctionNote : null,
+            IsPrediction     = !_isCalibrated
+        };
+    }
+
+    /// <summary>
+    /// returns the best `count` router positions that respect the zones and the constraints:
+    ///   - possible spots marked by the user -> only those spots are scored and ranked
+    ///   - otherwise hierarchical grid search: coarse 40px over the surveyed area -> top-K ->
+    ///     fine 5px in a 60px radius, then the best positions that are at least 1.5 m apart, so the
+    ///     alternatives are real alternatives and not the same spot shifted by a few pixels.
+    /// with a maximum relocation distance, every position must stay inside that circle.
+    /// </summary>
+    private List<(Point Pos, ScoreBreakdown Score)> FindTopPositions(int count)
+    {
+        var ctx = _ctx!;
+        double mapWidth = ctx.MapWidth, mapHeight = ctx.MapHeight;
+
+        // spot mode (v2.4): the user knows where the router can physically go
+        if (ctx.Spots.Count > 0)
+        {
+            var allowedSpots = ctx.Spots.Where(s => IsAllowed(s.Position, ctx)).ToList();
+            if (allowedSpots.Count == 0)
+                throw new InvalidOperationException(
+                    "Niciun loc posibil marcat nu respectă restricțiile (zonă interzisă sau prea departe de routerul actual). " +
+                    "Mută locurile, mărește distanța de mutare sau șterge zona interzisă.");
+
+            return allowedSpots
+                .Select(s => (Pos: s.Position, Score: ScorePosition(s.Position, ctx)))
+                .OrderByDescending(x => x.Score.Total)
+                .Take(count)
+                .ToList();
+        }
+
+        // phase 1 — coarse scan (large step, covers entire space quickly); forbidden / out of reach excluded
+        var coarseCandidates = GenerateBoundedCandidateGrid(ctx.SearchBounds, COARSE_STEP)
+            .Concat(RelocationCandidates(ctx))
+            .Where(p => IsAllowed(p, ctx))
+            .ToList();
+
+        if (coarseCandidates.Count == 0)
+            throw new InvalidOperationException(ctx.MaxRelocationPx.HasValue
+                ? "Nicio poziție din raza de mutare permisă nu e disponibilă (zone interzise). Mărește distanța de mutare."
+                : "Toate pozițiile posibile pentru router sunt în zone interzise. Micșorează sau șterge o zonă interzisă.");
+
+        var coarseScored = coarseCandidates
+            .Select(c => (Pos: c, Score: ScorePosition(c, ctx)))
+            .ToList();
+
+        // phase 2 — fine refinement around top-K coarse winners (best point per neighborhood)
+        var topCoarse = coarseScored
+            .OrderByDescending(x => x.Score.Total)
+            .Take(TOP_K)
+            .ToList();
+
+        var refined = new List<(Point Pos, ScoreBreakdown Score)>();
+        foreach (var (center, centerScore) in topCoarse)
+        {
+            var bestLocal = (Pos: center, Score: centerScore);
+
             double startX = Math.Max(0, center.X - FINE_RADIUS);
             double endX   = Math.Min(mapWidth,  center.X + FINE_RADIUS);
             double startY = Math.Max(0, center.Y - FINE_RADIUS);
@@ -246,123 +716,328 @@ public class RouterOptimizationService
             for (double y = startY; y <= endY; y += FINE_STEP)
             {
                 var candidate = new Point(x, y);
-                double score = ScoreCandidate(candidate, evaluationPoints, obstacles, wallSegments,
-                                              pixelsPerMeter, realMeasurements, hasMeasurements,
-                                              surveyPoints, mapWidth, mapHeight);
-                if (score > bestScore)
-                {
-                    bestScore    = score;
-                    bestPosition = candidate;
-                }
+                if (!IsAllowed(candidate, ctx)) continue;
+
+                var score = ScorePosition(candidate, ctx);
+                if (score.Total > bestLocal.Score.Total)
+                    bestLocal = (candidate, score);
             }
+
+            refined.Add(bestLocal);
         }
 
-        return bestPosition;
-    }
+        // phase 3 — diverse top-N: greedy pick, skipping positions closer than the minimum separation.
+        // inside a small relocation circle 1.5 m would leave room for a single position,
+        // so the separation shrinks to half of the allowed radius there
+        double minSeparation = Math.Max(1.5 * ctx.Ppm, 60.0);
+        if (ctx.MaxRelocationPx is double r)
+            minSeparation = Math.Max(10.0, Math.Min(minSeparation, r * 0.5));
 
-    /// <summary>
-    /// computes the signal using full Log-Distance Path Loss + raycasting.
-    /// </summary>
-    private double CalculateSignalAtPoint(
-        Point routerPos,
-        Point targetPos,
-        List<MapElement> obstacles,
-        List<(double X1, double Y1, double X2, double Y2)> wallSegments,
-        double pixelsPerMeter)
-    {
-        double distPx = Distance(routerPos, targetPos);
-        if (distPx < 1.0) return _txPowerDbm;
+        var pool = refined.Concat(coarseScored).OrderByDescending(x => x.Score.Total);
 
-        double distMeters = distPx / pixelsPerMeter;
-        if (distMeters < REFERENCE_DISTANCE_M)
-            distMeters = REFERENCE_DISTANCE_M;
-
-        // 1. free space path loss (depends on the band's frequency)
-        double wavelength = 3e8 / (_frequencyGHz * 1e9);
-        double pl_d0 = 20 * Math.Log10(4 * Math.PI * REFERENCE_DISTANCE_M / wavelength);
-
-        // 2. log-distance path loss (the exponent depends on the band)
-        double pathLoss = pl_d0 + 10 * _pathLossExp * Math.Log10(distMeters / REFERENCE_DISTANCE_M);
-
-        // 3. obstacles (stamps) + drawn walls (full raycasting)
-        double obstacleLoss = CalculateObstaclePenalty(routerPos, targetPos, obstacles);
-        double wallLoss = CalculateWallPenalty(routerPos, targetPos, wallSegments);
-
-        // 4. shadowing
-        double shadowingPenalty = SHADOWING_STD_DEV / 2;
-
-        return _txPowerDbm - pathLoss - obstacleLoss - wallLoss - shadowingPenalty;
-    }
-
-    /// <summary>
-    /// raycasting through the drawn walls (identical to HeatmapService).
-    /// </summary>
-    private double CalculateWallPenalty(
-        Point from,
-        Point to,
-        List<(double X1, double Y1, double X2, double Y2)> wallSegments)
-    {
-        if (wallSegments == null || wallSegments.Count == 0)
-            return 0;
-
-        double totalPenalty = 0;
-
-        foreach (var wall in wallSegments)
+        var picked = new List<(Point Pos, ScoreBreakdown Score)>();
+        foreach (var c in pool)
         {
-            if (LinesIntersect(
-                from.X, from.Y, to.X, to.Y,
-                wall.X1, wall.Y1, wall.X2, wall.Y2))
-            {
-                totalPenalty += _wallPenaltyDbm;
-            }
+            if (picked.Any(p => Distance(p.Pos, c.Pos) < minSeparation)) continue;
+            picked.Add(c);
+            if (picked.Count >= count) break;
         }
 
-        return totalPenalty;
+        return picked;
     }
 
     /// <summary>
-    /// raycasting through obstacles (stamps: fridge, microwave, etc.).
+    /// extra coarse candidates inside the relocation circle: the 40px grid can be too sparse for a
+    /// radius of 1-2 m, so the circle gets its own grid (about 4 steps per radius) plus its center.
     /// </summary>
-    private double CalculateObstaclePenalty(Point from, Point to, List<MapElement> obstacles)
+    private static IEnumerable<Point> RelocationCandidates(SearchContext ctx)
     {
-        if (obstacles == null || obstacles.Count == 0) return 0;
+        if (ctx.RelocationCenter is not Point c || ctx.MaxRelocationPx is not double r) yield break;
 
-        double totalPenalty = 0;
-        const double obstacleRadius = 20.0;
+        yield return c;
+        double step = Math.Clamp(r / 4.0, FINE_STEP, COARSE_STEP);
+        for (double x = c.X - r; x <= c.X + r; x += step)
+            for (double y = c.Y - r; y <= c.Y + r; y += step)
+                if (x >= 0 && y >= 0 && x <= ctx.MapWidth && y <= ctx.MapHeight)
+                    yield return new Point(x, y);
+    }
 
-        foreach (var obs in obstacles)
+    private static bool IsForbidden(Point p, SearchContext ctx) =>
+        ctx.ForbiddenZones.Any(z => z.Contains(p));
+
+    /// <summary>
+    /// a position is allowed when it is outside every forbidden zone and,
+    /// with a relocation limit, at most that far from the current router.
+    /// </summary>
+    private static bool IsAllowed(Point p, SearchContext ctx)
+    {
+        if (IsForbidden(p, ctx)) return false;
+        if (ctx.RelocationCenter is Point c && ctx.MaxRelocationPx is double r && Distance(p, c) > r + 0.5)
+            return false;
+        return true;
+    }
+
+    /// <summary>the possible spot at this exact position (spot mode), or null.</summary>
+    private static CandidateSpot? SpotAt(Point p, SearchContext ctx) =>
+        ctx.Spots.FirstOrDefault(s => Distance(s.Position, p) < 0.5);
+
+    /// <summary>
+    /// multi-criteria score of a router position:
+    ///   without priority zones: min signal 50% + uniformity 35% + position 15%
+    ///   with priority zones:    zones 40% + min signal 25% + uniformity 20% + position 15%
+    /// the zone term rewards the share of each zone that reaches its target, with partial credit
+    /// for near misses (so the search is pulled towards the zone even before it fully meets it).
+    /// </summary>
+    private ScoreBreakdown ScorePosition(Point candidate, SearchContext ctx)
+    {
+        double minSignal   = double.MaxValue;
+        double totalSignal = 0;
+        double totalWeight = 0;
+        var    signals     = new List<double>(ctx.EvaluationPoints.Count);
+
+        foreach (var (evalPoint, w) in ctx.EvaluationPoints)
         {
-            double cx = obs.X + obstacleRadius;
-            double cy = obs.Y + obstacleRadius;
-
-            if (LineIntersectsCircle(from.X, from.Y, to.X, to.Y, cx, cy, obstacleRadius))
-            {
-                double distToObstacle = DistanceToLineSegment(
-                    new Point(cx, cy), from, to);
-
-                double attenuationFactor = 1.0 - (distToObstacle / obstacleRadius);
-                totalPenalty += obs.SignalPenalty * Math.Max(0.5, attenuationFactor);
-            }
+            double signal = SignalAt(candidate, evalPoint, ctx.Obstacles, ctx.WallSegments, ctx.Ppm);
+            if (signal < minSignal) minSignal = signal;
+            totalSignal += signal * w;
+            totalWeight += w;
+            signals.Add(signal);
         }
 
-        return totalPenalty;
+        double avgSignal       = totalSignal / totalWeight;
+        double variance        = signals.Sum(s => Math.Pow(s - avgSignal, 2)) / signals.Count;
+        double uniformityScore = 1.0 / (1.0 + variance / 100.0);
+        double positionScore   = CalculatePositionScore(candidate, ctx.SearchBounds) / 100.0;
+        double normalizedMin   = Math.Clamp((minSignal + 90.0) / 60.0, 0.0, 1.0);
+
+        // v2.9: with the measurement correction the position prior weighs 5% instead of 15%;
+        // the other weights are scaled so the total stays 100%
+        double wPos  = HasMeasurementCorrection ? WEIGHT_POSITION_CORRECTED : WEIGHT_POSITION;
+        double scale = (1.0 - wPos) / (1.0 - WEIGHT_POSITION);
+
+        if (ctx.PriorityZones.Count == 0)
+        {
+            double total = normalizedMin   * WEIGHT_MIN_SIGNAL * scale +
+                           uniformityScore * WEIGHT_UNIFORMITY * scale +
+                           positionScore   * wPos;
+            return new ScoreBreakdown(total, normalizedMin, uniformityScore, positionScore, null);
+        }
+
+        // zone satisfaction, weighted by importance
+        double zoneSum = 0, importanceSum = 0;
+        foreach (var (zone, samples) in ctx.PriorityZones)
+        {
+            int meeting = 0;
+            double soft = 0;
+            foreach (var p in samples)
+            {
+                double s = SignalAt(candidate, p, ctx.Obstacles, ctx.WallSegments, ctx.Ppm);
+                if (s >= zone.TargetDbm) meeting++;
+                // partial credit: 0 at 15 dB below the target, 1 at the target
+                soft += Math.Clamp((s - (zone.TargetDbm - 15.0)) / 15.0, 0.0, 1.0);
+            }
+
+            double fraction  = (double)meeting / samples.Count;
+            double zoneScore = 0.7 * fraction + 0.3 * soft / samples.Count;
+
+            int importance = Math.Clamp(zone.Importance, 1, 3);
+            zoneSum       += zoneScore * importance;
+            importanceSum += importance;
+        }
+        double zonesScore = zoneSum / importanceSum;
+
+        double totalWithZones = zonesScore      * 0.40 * scale +
+                                normalizedMin   * 0.25 * scale +
+                                uniformityScore * 0.20 * scale +
+                                positionScore   * wPos;
+
+        return new ScoreBreakdown(totalWithZones, normalizedMin, uniformityScore, positionScore, zonesScore);
+    }
+
+    // explanations
+
+    /// <summary>
+    /// simulates one position: coverage statistics, weakest point and the result in each priority zone.
+    /// `transmitters` is the router position, or every node of a mesh plan (v2.5); Pos = the first one.
+    /// </summary>
+    private (int Rank, Point Pos, bool IsCurrent, ScoreBreakdown Score, CoverageStats Stats, double Weakest, List<ZoneResult> Zones)
+        Simulate(int rank, IReadOnlyList<Point> transmitters, bool isCurrent, ScoreBreakdown score, List<HeatmapPoint>? measuredPoints, SearchContext ctx)
+    {
+        var samples = SimulateCoverage(transmitters, ctx.SurveyPoints, ctx.AllZones, ctx.Obstacles, ctx.WallSegments,
+                                       ctx.MapWidth, ctx.MapHeight, ctx.Ppm);
+        var stats   = PropagationModel.BuildStats(samples, hasWallCount: true);
+        double weakest = samples.Count > 0 ? samples.Min(s => s.Signal) : -100;
+
+        var zoneResults = new List<ZoneResult>();
+        foreach (var (zone, zoneSamples) in ctx.PriorityZones)
+        {
+            var sim = zoneSamples
+                .Select(p => BestSignal(transmitters, p, ctx.Obstacles, ctx.WallSegments, ctx.Ppm))
+                .ToList();
+
+            double? beforeAvg = null, beforePct = null;
+            if (measuredPoints is { Count: >= 2 })
+            {
+                var measured = zoneSamples
+                    .Select(p => PropagationModel.EstimateIdw(p.X, p.Y, measuredPoints, ctx.Obstacles,
+                                                             ctx.WallSegments, ctx.Ppm, _profile))
+                    .ToList();
+                beforeAvg = measured.Average();
+                beforePct = measured.Count(s => s >= zone.TargetDbm) * 100.0 / measured.Count;
+            }
+
+            zoneResults.Add(new ZoneResult(
+                zone.Name,
+                zone.TargetDbm,
+                sim.Average(s => s.Signal),
+                sim.Min(s => s.Signal),
+                sim.Count(s => s.Signal >= zone.TargetDbm) * 100.0 / sim.Count,
+                beforeAvg,
+                beforePct,
+                sim.Average(s => s.Walls)));
+        }
+
+        return (rank, transmitters[0], isCurrent, score, stats, weakest, zoneResults);
     }
 
     /// <summary>
-    /// positioning score (prefers the center, avoids edges/corners).
+    /// builds the concrete reasons shown when the user clicks a position on the map:
+    /// score breakdown, how each priority zone is served (vs. today), coverage, weakest point,
+    /// walls, distance from the current router and, for alternatives, why they rank lower than #1.
     /// </summary>
-    private double CalculatePositionScore(
-        Point candidate,
-        List<SurveyPoint> surveyPoints,
-        double mapWidth,
-        double mapHeight)
+    private static List<string> BuildReasons(
+        (int Rank, Point Pos, bool IsCurrent, ScoreBreakdown Score, CoverageStats Stats, double Weakest, List<ZoneResult> Zones) c,
+        (int Rank, Point Pos, bool IsCurrent, ScoreBreakdown Score, CoverageStats Stats, double Weakest, List<ZoneResult> Zones) best,
+        (int Rank, Point Pos, bool IsCurrent, ScoreBreakdown Score, CoverageStats Stats, double Weakest, List<ZoneResult> Zones)? current,
+        double? distanceM,
+        CandidateSpot? spot,
+        SearchContext ctx)
+    {
+        var reasons = new List<string>();
+        static int Pct(double v) => (int)Math.Round(v * 100);
+
+        // 0. where the candidate comes from (v2.4 constraints)
+        if (spot != null)
+            reasons.Add(ctx.Spots.Count == 1
+                ? $"Singurul loc posibil marcat de tine („{spot.Name}”)."
+                : $"Locul posibil „{spot.Name}” marcat de tine — comparat cu {(ctx.Spots.Count == 2 ? "celălalt loc" : $"celelalte {ctx.Spots.Count - 1} locuri")}.");
+        if (!c.IsCurrent && ctx.MaxRelocationM is double maxM && distanceM is double dm)
+            reasons.Add($"Respectă limita de mutare: {dm:F1} m din maximum {maxM:F0} m față de routerul actual.");
+        static string Points(int n) => n == 1 ? "1 punct" : $"{n} puncte";
+
+        // 1. what this entry is
+        if (c.IsCurrent)
+        {
+            reasons.Add(ctx.IsPrediction
+                ? "Routerul tău, marcat pe hartă — PREDICȚIE cu parametrii impliciți ai benzii, fără măsurători " +
+                  $"(precizie tipică ±{PredictionTypicalErrorDb:F0} dB). 3–5 puncte de măsurare calibrează modelul."
+                : ctx.HasCorrection
+                ? "Routerul tău de acum, simulat cu modelul calibrat și corectat local cu măsurătorile — referința pentru comparație."
+                : "Routerul tău de acum, simulat cu modelul calibrat din măsurători — referința pentru comparație.");
+            int gain = Pct(best.Score.Total) - Pct(c.Score.Total);
+            // a gain of a few points is within the model error (v2.9): moving the router is not worth it
+            reasons.Add(gain > 3
+                ? $"Varianta #1 obține cu {Points(gain)} mai mult."
+                : gain > 0
+                ? $"Varianta #1 obține doar cu {Points(gain)} mai mult — diferență în marja de eroare a modelului: poziția actuală e practic la fel de bună."
+                : "Nicio poziție testată nu e semnificativ mai bună: poziția actuală e deja foarte bună.");
+        }
+
+        // 2. score breakdown
+        string breakdown = $"Scor {Pct(c.Score.Total)}/100 — semnal minim {Pct(c.Score.MinSignal)}%, " +
+                           $"uniformitate {Pct(c.Score.Uniformity)}%, poziție {Pct(c.Score.Position)}%";
+        if (c.Score.Zones is double zs) breakdown += $", zone prioritare {Pct(zs)}%";
+        reasons.Add(breakdown + ".");
+
+        // 3. priority zones
+        foreach (var z in c.Zones)
+            reasons.Add(ZoneReason(z));
+
+        // 4. whole-home coverage and weakest point
+        string coverage = $"Acoperire utilizabilă (peste -80 dBm): {c.Stats.CoveragePercent:F0}% din suprafață";
+        if (current is { } cur && !c.IsCurrent)
+            coverage += $" (poziția actuală: {cur.Stats.CoveragePercent:F0}%)";
+        reasons.Add(coverage + ".");
+
+        string weakest = $"Cel mai slab punct din casă: {c.Weakest:F0} dBm";
+        if (current is { } cur2 && !c.IsCurrent)
+        {
+            double delta = c.Weakest - cur2.Weakest;
+            if (Math.Abs(delta) >= 1)
+                weakest += delta > 0 ? $" (cu {delta:F0} dB mai bun decât acum)" : $" (cu {-delta:F0} dB mai slab decât acum)";
+        }
+        reasons.Add(weakest + ".");
+
+        // 5. walls
+        if (c.Stats.AvgWallCount > 0.05)
+            reasons.Add($"Semnalul traversează în medie {c.Stats.AvgWallCount:F1} pereți până în restul casei.");
+        else
+            reasons.Add("Semnalul ajunge în restul casei practic fără pereți intermediari.");
+
+        // 6. distance from the current router
+        if (!c.IsCurrent && distanceM is double d && ctx.MaxRelocationM == null) // already said in step 0 otherwise
+            reasons.Add(d < 1.0
+                ? "Practic în locul routerului actual (sub 1 m): poziția de acum e deja aproape optimă."
+                : $"La {d:F1} m de routerul actual.");
+
+        // 7. alternatives: why they rank below #1
+        if (!c.IsCurrent && c.Rank > 1)
+        {
+            int diff = Pct(best.Score.Total) - Pct(c.Score.Total);
+            var deficits = new List<(double Gap, string Text)>
+            {
+                (best.Score.MinSignal  - c.Score.MinSignal,  "semnalul în cel mai slab punct e mai mic"),
+                (best.Score.Uniformity - c.Score.Uniformity, "acoperirea e mai puțin uniformă"),
+                (best.Score.Position   - c.Score.Position,   "e mai aproape de marginea casei")
+            };
+            if (best.Score.Zones is double bz && c.Score.Zones is double cz)
+                deficits.Add((bz - cz, "zonele prioritare sunt mai slab acoperite"));
+
+            var main = deficits.OrderByDescending(x => x.Gap).First();
+            string line = diff <= 0
+                ? "Practic la egalitate cu varianta #1 — o alternativă la fel de bună."
+                : $"Cu {Points(diff)} sub varianta #1, în principal pentru că {main.Text}.";
+
+            if (current is { } cur3)
+            {
+                double dBest = Distance(best.Pos, cur3.Pos) / ctx.Ppm;
+                double dThis = Distance(c.Pos, cur3.Pos) / ctx.Ppm;
+                if (dBest - dThis >= 1.0)
+                    line += $" Avantaj: e cu {dBest - dThis:F1} m mai aproape de routerul actual (mai puțin cablu de mutat).";
+            }
+            reasons.Add(line);
+        }
+
+        // 8. what the measurements revealed beyond the model (v2.9), once, on the recommended position
+        if (c.Rank == 1 && !c.IsCurrent && ctx.CorrectionNote != null)
+            reasons.Add(ctx.CorrectionNote);
+
+        return reasons;
+    }
+
+    /// <summary>
+    /// one priority zone in the explanations: simulated signal vs. target (and vs. today, when measured).
+    /// </summary>
+    private static string ZoneReason(ZoneResult z)
+    {
+        string mark = z.MeetsTarget ? "✓" : "⚠";
+        string line = $"{mark} {z.ZoneName}: {z.AvgSignal:F0} dBm în medie, {z.PercentMeeting:F0}% din zonă ≥ {z.TargetDbm:F0} dBm";
+        if (z.BeforeAvgSignal is double ba && z.BeforePercentMeeting is double bp)
+            line += $" (acum: {ba:F0} dBm, {bp:F0}%)";
+        if (!z.MeetsTarget)
+            line += $" — cel mai slab punct {z.MinSignal:F0} dBm";
+        return line + ".";
+    }
+
+    /// <summary>
+    /// positioning score (prefers the center, avoids edges/corners) inside `bounds`
+    /// (the survey area, or the outline of the home in prediction mode, v2.10).
+    /// </summary>
+    private double CalculatePositionScore(Point candidate, (double MinX, double MinY, double MaxX, double MaxY) bounds)
     {
         double score = 100.0;
 
-        double minX = surveyPoints.Min(p => p.X);
-        double maxX = surveyPoints.Max(p => p.X);
-        double minY = surveyPoints.Min(p => p.Y);
-        double maxY = surveyPoints.Max(p => p.Y);
+        var (minX, minY, maxX, maxY) = bounds;
 
         double centerX = (minX + maxX) / 2;
         double centerY = (minY + maxY) / 2;
@@ -402,182 +1077,146 @@ public class RouterOptimizationService
         return Math.Max(0, score - centerPenalty - edgePenalty - cornerPenalty);
     }
 
-    private double ScoreCandidate(
-        Point candidate,
-        List<(Point point, double weight)> evaluationPoints,
-        List<MapElement> obstacles,
-        List<(double X1, double Y1, double X2, double Y2)> wallSegments,
-        double pixelsPerMeter,
-        List<(Point pos, int signal)>? realMeasurements,
-        bool hasMeasurements,
-        List<SurveyPoint> surveyPoints,
-        double mapWidth,
-        double mapHeight)
-    {
-        double minSignal   = double.MaxValue;
-        double totalSignal = 0;
-        double totalWeight = 0;
-        var    signals     = new List<double>(evaluationPoints.Count);
-
-        foreach (var (evalPoint, w) in evaluationPoints)
-        {
-            double signal = CalculateSignalAtPoint(candidate, evalPoint, obstacles, wallSegments, pixelsPerMeter);
-            if (signal < minSignal) minSignal = signal;
-            totalSignal += signal * w;
-            totalWeight += w;
-            signals.Add(signal);
-        }
-
-        double avgSignal      = totalSignal / totalWeight;
-        double variance       = signals.Sum(s => Math.Pow(s - avgSignal, 2)) / signals.Count;
-        double uniformityScore = 100.0 / (1.0 + variance / 100.0);
-        double positionScore   = CalculatePositionScore(candidate, surveyPoints, mapWidth, mapHeight);
-        double normalizedMin   = Math.Clamp((minSignal + 90.0) / 60.0, 0.0, 1.0);
-
-        double measureFitScore = 100.0;
-        if (hasMeasurements)
-        {
-            double totalResidual = 0;
-            foreach (var (pos, measured) in realMeasurements!)
-            {
-                double simulated = CalculateSignalAtPoint(candidate, pos, obstacles, wallSegments, pixelsPerMeter);
-                totalResidual += Math.Abs(measured - simulated);
-            }
-            measureFitScore = 100.0 / (1.0 + totalResidual / realMeasurements!.Count / 12.0);
-        }
-
-        double wSignal  = hasMeasurements ? 0.30 : 0.50;
-        double wUniform = hasMeasurements ? 0.25 : 0.35;
-        double wPos     = 0.15;
-        double wFit     = hasMeasurements ? 0.30 : 0.00;
-
-        return normalizedMin             * wSignal  +
-               (uniformityScore / 100.0) * wUniform +
-               (positionScore   / 100.0) * wPos     +
-               (measureFitScore / 100.0) * wFit;
-    }
-
+    /// <summary>
+    /// candidate grid inside the box of the survey points (no points: the middle 60% of the map).
+    /// kept for the survey-based callers; the search itself uses SearchBounds (v2.10).
+    /// </summary>
     private List<Point> GenerateBoundedCandidateGrid(
         List<SurveyPoint> surveyPoints,
         double mapWidth,
         double mapHeight,
         int step = COARSE_STEP)
     {
-        var grid = new List<Point>();
-
         if (surveyPoints.Count == 0)
         {
+            var grid = new List<Point>();
             for (double x = mapWidth * 0.2; x < mapWidth * 0.8; x += step)
                 for (double y = mapHeight * 0.2; y < mapHeight * 0.8; y += step)
                     grid.Add(new Point(x, y));
             return grid;
         }
 
-        double minX = surveyPoints.Min(p => p.X);
-        double maxX = surveyPoints.Max(p => p.X);
-        double minY = surveyPoints.Min(p => p.Y);
-        double maxY = surveyPoints.Max(p => p.Y);
+        return GenerateBoundedCandidateGrid(SurveyBox(surveyPoints), step);
+    }
+
+    /// <summary>
+    /// where the search looks for router positions (v2.10):
+    ///   at least 3 survey points -> their box (as before v2.10)
+    ///   fewer points + walls     -> the outline of the home (prediction mode, or a quick calibration
+    ///                               with 1-2 points that do not describe the home)
+    ///   otherwise                -> the box of the points, or the middle 60% of the map
+    /// </summary>
+    private static (double MinX, double MinY, double MaxX, double MaxY) SearchBoundsFor(
+        List<SurveyPoint> surveyPoints,
+        List<WallSegment> wallSegments,
+        double mapWidth, double mapHeight,
+        double ppm)
+    {
+        if (surveyPoints.Count >= 3) return SurveyBox(surveyPoints);
+        if (PropagationModel.HouseBounds(wallSegments, ppm) is { } house) return house;
+        if (surveyPoints.Count > 0) return SurveyBox(surveyPoints);
+        return (mapWidth * 0.2, mapHeight * 0.2, mapWidth * 0.8, mapHeight * 0.8);
+    }
+
+    private static (double MinX, double MinY, double MaxX, double MaxY) SurveyBox(IReadOnlyList<SurveyPoint> surveyPoints) =>
+        (surveyPoints.Min(p => p.X), surveyPoints.Min(p => p.Y), surveyPoints.Max(p => p.X), surveyPoints.Max(p => p.Y));
+
+    /// <summary>
+    /// candidate grid inside `bounds`, 30 px away from its edges.
+    /// </summary>
+    private static List<Point> GenerateBoundedCandidateGrid(
+        (double MinX, double MinY, double MaxX, double MaxY) bounds,
+        int step = COARSE_STEP)
+    {
+        var grid = new List<Point>();
+        var (minX, minY, maxX, maxY) = bounds;
 
         const double margin = 30;
         minX += margin; maxX -= margin;
         minY += margin; maxY -= margin;
 
-        if (maxX <= minX || maxY <= minY)
-            return new List<Point> { new Point(mapWidth / 2, mapHeight / 2) };
+        // a narrow axis (span <= 2 * margin, e.g. a corridor or points measured on a line)
+        // collapses to its center line only; the other axis keeps its full range.
+        // before v2.7 one narrow axis returned a single center point for the whole search
+        var xs = AxisValues(minX, maxX, step);
+        var ys = AxisValues(minY, maxY, step);
 
-        for (double x = minX; x <= maxX; x += step)
-            for (double y = minY; y <= maxY; y += step)
+        foreach (var x in xs)
+            foreach (var y in ys)
                 grid.Add(new Point(x, y));
 
         return grid;
     }
 
+    /// <summary>
+    /// coordinates along one axis of the candidate grid: every step from min to max,
+    /// or only the midpoint when the range is empty (narrow survey along that axis)
+    /// </summary>
+    private static List<double> AxisValues(double min, double max, int step)
+    {
+        if (max <= min)
+            return [(min + max) / 2];
+
+        var values = new List<double>();
+        for (double v = min; v <= max; v += step)
+            values.Add(v);
+        return values;
+    }
+
+    /// <summary>
+    /// evaluation points of the min-signal / uniformity criteria: a 1 m grid over the area of interest
+    /// (PropagationModel.AreaOfInterest, the same area as the coverage statistics; weight 1) + the survey points
+    /// themselves (weight 3). points inside ignored zones are skipped.
+    /// before v2.9 the grid covered only the box of the survey points, with a fixed 120 px step
+    /// (6 m at 20 px/m, i.e. a handful of points): the score and the shown statistics described
+    /// different areas, so a recommended position could show a weaker "weakest point" than today.
+    /// </summary>
     private List<(Point point, double weight)> GenerateWeightedEvaluationPoints(
         List<SurveyPoint> surveyPoints,
-        double mapWidth,
-        double mapHeight)
+        IReadOnlyList<OptimizationZone> zones,
+        List<WallSegment> wallSegments,
+        int mapWidth, int mapHeight, double ppm)
     {
         var points = new List<(Point, double)>();
+        var ignored = zones.Where(z => z.Kind == ZoneKind.Ignored).ToList();
+        bool IsIgnored(Point p) => ignored.Any(z => z.Contains(p));
 
-        int evalStep = COARSE_STEP * 3;
-        double minX = surveyPoints.Min(p => p.X);
-        double maxX = surveyPoints.Max(p => p.X);
-        double minY = surveyPoints.Min(p => p.Y);
-        double maxY = surveyPoints.Max(p => p.Y);
+        double evalStep = Math.Max(ppm, 10.0); // 1 m
+        var (minX, minY, maxX, maxY) = PropagationModel.AreaOfInterest(surveyPoints, zones, mapWidth, mapHeight, ppm, wallSegments);
 
-        for (double x = minX; x <= maxX; x += evalStep)
-            for (double y = minY; y <= maxY; y += evalStep)
-                points.Add((new Point(x, y), 1.0));
+        // the last row / column sits on the far edge, so the corners of the area are always evaluated
+        static IEnumerable<double> Axis(double min, double max, double step)
+        {
+            double v = min;
+            for (; v < max - step * 0.5; v += step) yield return v;
+            yield return max;
+        }
+
+        foreach (double x in Axis(minX, maxX, evalStep))
+            foreach (double y in Axis(minY, maxY, evalStep))
+            {
+                var p = new Point(x, y);
+                if (!IsIgnored(p)) points.Add((p, 1.0));
+            }
 
         foreach (var sp in surveyPoints)
-            points.Add((new Point(sp.X, sp.Y), 3.0));
+        {
+            var p = new Point(sp.X, sp.Y);
+            if (!IsIgnored(p)) points.Add((p, 3.0));
+        }
+
+        // everything ignored: fall back to the survey points (or the center of the area without points),
+        // the score needs at least one point
+        if (points.Count == 0)
+            foreach (var sp in surveyPoints)
+                points.Add((new Point(sp.X, sp.Y), 3.0));
+        if (points.Count == 0)
+            points.Add((new Point((minX + maxX) / 2, (minY + maxY) / 2), 1.0));
 
         return points;
     }
 
-    // geometry helper methods
-
-    /// <summary>
-    /// line-line intersection (identical to HeatmapService).
-    /// </summary>
-    private bool LinesIntersect(
-        double x1, double y1, double x2, double y2,
-        double x3, double y3, double x4, double y4)
-    {
-        double d = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
-        if (Math.Abs(d) < 1e-10) return false;
-
-        double t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / d;
-        double u = -((x1 - x2) * (y1 - y3) - (y1 - y2) * (x1 - x3)) / d;
-
-        return t > 0 && t < 1 && u > 0 && u < 1;
-    }
-
-    /// <summary>
-    /// extracts wall segments from the InkCanvas (identical to HeatmapService).
-    /// </summary>
-    private List<(double X1, double Y1, double X2, double Y2)> ExtractWallSegments(
-        StrokeCollection strokes)
-    {
-        var segments = new List<(double, double, double, double)>();
-        if (strokes == null) return segments;
-
-        foreach (var stroke in strokes)
-        {
-            var points = stroke.StylusPoints;
-            for (int i = 0; i < points.Count - 1; i++)
-            {
-                segments.Add((
-                    points[i].X,
-                    points[i].Y,
-                    points[i + 1].X,
-                    points[i + 1].Y));
-            }
-        }
-
-        return segments;
-    }
-
-    private bool LineIntersectsCircle(
-        double x1, double y1, double x2, double y2,
-        double cx, double cy, double r)
-    {
-        double dx = x2 - x1;
-        double dy = y2 - y1;
-        double lenSq = dx * dx + dy * dy;
-
-        if (lenSq == 0)
-            return (cx - x1) * (cx - x1) + (cy - y1) * (cy - y1) <= r * r;
-
-        double t = Math.Max(0, Math.Min(1,
-            ((cx - x1) * dx + (cy - y1) * dy) / lenSq));
-
-        double closestX = x1 + t * dx;
-        double closestY = y1 + t * dy;
-
-        return (cx - closestX) * (cx - closestX) +
-               (cy - closestY) * (cy - closestY) <= r * r;
-    }
+    // optimized heatmap
 
     /// <summary>
     /// directly generates a BitmapSource with the simulated signal heatmap from the optimal position.
@@ -587,61 +1226,58 @@ public class RouterOptimizationService
     /// </summary>
     public BitmapSource GenerateOptimizedHeatmap(
         Point routerPosition,
-        List<MapElement> obstacles,
+        List<MapElement> elements,
+        StrokeCollection drawnWalls,
+        int width,
+        int height,
+        double pixelsPerMeter)
+        => GenerateOptimizedHeatmap([routerPosition], elements, drawnWalls, width, height, pixelsPerMeter);
+
+    /// <summary>
+    /// heatmap for several transmitters (mesh plan, v2.5): every pixel shows the strongest node,
+    /// the range fade is measured from the nearest node.
+    /// </summary>
+    public BitmapSource GenerateOptimizedHeatmap(
+        IReadOnlyList<Point> transmitters,
+        List<MapElement> elements,
         StrokeCollection drawnWalls,
         int width,
         int height,
         double pixelsPerMeter)
     {
-        if (width <= 0 || height <= 0) return null!;
+        if (width <= 0 || height <= 0 || transmitters.Count == 0) return null!;
 
-        var wallSegments = ExtractWallSegments(drawnWalls);
+        var wallSegments = PropagationModel.ExtractWallSegments(drawnWalls);
+        var obstacles = elements.Where(e => e.Type != ElementType.Router).ToList();
         const int step = 2;
 
         int    stride = width * 4;
         byte[] pixels = new byte[height * stride];
 
-        double ppm = pixelsPerMeter > 1.0 ? pixelsPerMeter : 50.0;
+        double ppm = PropagationModel.NormalizeScale(pixelsPerMeter);
+        double maxRangeM = _isMlo ? PropagationModel.Band24.MaxRangeM : _profile.MaxRangeM;
 
         for (int y = 0; y < height; y += step)
         {
             for (int x = 0; x < width; x += step)
             {
-                // hard cutoff based on the real distance (pixels to meters)
-                double distPx = Distance(routerPosition, new Point(x, y));
-                double distM  = distPx / ppm;
-
-                if (_maxRangeM > 0 && distM >= _maxRangeM)
+                // hard cutoff based on the real distance (pixels to meters) to the nearest node
+                var pixel = new Point(x, y);
+                double distM = transmitters.Min(t => Distance(t, pixel)) / ppm;
+                if (distM >= maxRangeM)
                     continue; // fully transparent pixel, no signal calculation
 
-                double signal;
+                double signal = transmitters.Count == 1
+                    ? SignalAt(transmitters[0], pixel, obstacles, wallSegments, ppm)
+                    : transmitters.Max(t => SignalAt(t, pixel, obstacles, wallSegments, ppm));
 
-                if (_isMlo)
-                {
-                    // WiFi 7 MLO: the client picks the band with the best signal per frame
-                    // simulate all 3 bands and take the maximum
-                    double s24 = CalcSignalForBand(routerPosition, new Point(x, y),
-                        obstacles, wallSegments, ppm, 2.4, 2.8, 5.0, 20.0);
-                    double s5  = CalcSignalForBand(routerPosition, new Point(x, y),
-                        obstacles, wallSegments, ppm, 5.0, 3.3, 8.0, 26.0);
-                    double s6  = CalcSignalForBand(routerPosition, new Point(x, y),
-                        obstacles, wallSegments, ppm, 6.0, 3.7, 12.0, 26.0);
-                    signal = Math.Max(s24, Math.Max(s5, s6));
-                }
-                else
-                {
-                    signal = CalculateSignalAtPoint(
-                        routerPosition, new Point(x, y),
-                        obstacles, wallSegments, ppm);
-                }
-
-                Color color = GetHeatmapColor(signal);
+                Color color = HeatmapService.GetColorFromSignal(signal);
 
                 // combined distance + signal fade (quadratic for a natural transition)
                 // distFade: starts at 60% of the max range, reaches 1.0 at the range limit
                 double distFade = 0.0;
-                if (_maxRangeM > 0 && distM > _maxRangeM * 0.6)
-                    distFade = Math.Min(1.0, (distM - _maxRangeM * 0.6) / (_maxRangeM * 0.4));
+                if (distM > maxRangeM * 0.6)
+                    distFade = Math.Min(1.0, (distM - maxRangeM * 0.6) / (maxRangeM * 0.4));
 
                 // signalFade: starts at -62 dBm (not -80), fully disappears at -90 dBm
                 double signalFade = signal < -62.0
@@ -669,275 +1305,80 @@ public class RouterOptimizationService
         return bitmap;
     }
 
-    /// <summary>
-    /// computes the signal for an explicitly specified band, used in MLO mode.
-    /// </summary>
-    private double CalcSignalForBand(
-        Point routerPos, Point targetPos,
-        List<MapElement> obstacles,
-        List<(double X1, double Y1, double X2, double Y2)> wallSegments,
-        double pixelsPerMeter,
-        double freqGHz, double pathLossExp, double wallPenaltyDbm, double txPowerDbm)
-    {
-        double distPx = Distance(routerPos, targetPos);
-        if (distPx < 1.0) return txPowerDbm;
-
-        double distM = Math.Max(distPx / pixelsPerMeter, REFERENCE_DISTANCE_M);
-        double wavelength = 3e8 / (freqGHz * 1e9);
-        double pl_d0 = 20 * Math.Log10(4 * Math.PI * REFERENCE_DISTANCE_M / wavelength);
-        double pathLoss = pl_d0 + 10 * pathLossExp * Math.Log10(distM / REFERENCE_DISTANCE_M);
-
-        double wallLoss = 0;
-        if (wallSegments != null)
-            foreach (var wall in wallSegments)
-                if (LinesIntersect(routerPos.X, routerPos.Y, targetPos.X, targetPos.Y,
-                                   wall.X1, wall.Y1, wall.X2, wall.Y2))
-                    wallLoss += wallPenaltyDbm;
-
-        double obstacleLoss = CalculateObstaclePenalty(routerPos, targetPos, obstacles);
-        return txPowerDbm - pathLoss - wallLoss - obstacleLoss - (SHADOWING_STD_DEV / 2.0);
-    }
-
-    private static Color GetHeatmapColor(double signal)
-    {
-        if (signal >= -40) return Color.FromRgb(0, 200, 0);
-        if (signal <= -90) return Color.FromRgb(255, 0, 0);
-
-        if (signal >= -55)
-        {
-            double t = (signal - (-55.0)) / 15.0;
-            return Color.FromRgb((byte)(173 - (int)(173 * t)), (byte)(255 - (int)(55 * t)), 0);
-        }
-        if (signal >= -70)
-        {
-            double t = (signal - (-70.0)) / 15.0;
-            return Color.FromRgb((byte)(255 - (int)(82 * t)), 255, 0);
-        }
-        if (signal >= -80)
-        {
-            double t = (signal - (-80.0)) / 10.0;
-            return Color.FromRgb(255, (byte)(165 + (int)(90 * t)), 0);
-        }
-
-        double t2 = (signal - (-90.0)) / 10.0;
-        return Color.FromRgb(255, (byte)(165 * t2), 0);
-    }
-
-    private double Distance(Point a, Point b)
-        => Math.Sqrt((a.X - b.X) * (a.X - b.X) + (a.Y - b.Y) * (a.Y - b.Y));
-
-    private double DistanceToLineSegment(Point point, Point lineStart, Point lineEnd)
-    {
-        double dx = lineEnd.X - lineStart.X;
-        double dy = lineEnd.Y - lineStart.Y;
-        double lenSq = dx * dx + dy * dy;
-
-        if (lenSq == 0)
-            return Distance(point, lineStart);
-
-        double t = Math.Max(0, Math.Min(1,
-            ((point.X - lineStart.X) * dx + (point.Y - lineStart.Y) * dy) / lenSq));
-
-        Point closest = new Point(
-            lineStart.X + t * dx,
-            lineStart.Y + t * dy);
-
-        return Distance(point, closest);
-    }
-
     // coverage statistics
 
     /// <summary>
+    /// simulated (signal, walls crossed) samples over the area of interest for the given transmitters
+    /// (one router, or every node of a mesh plan); walls are counted from the serving node, not derived
+    /// from the attenuation.
+    /// </summary>
+    private List<(double Signal, int Walls)> SimulateCoverage(
+        IReadOnlyList<Point> transmitters,
+        IReadOnlyList<SurveyPoint> surveyPoints,
+        IReadOnlyList<OptimizationZone>? zones,
+        List<MapElement> obstacles,
+        List<WallSegment> wallSegments,
+        int width, int height,
+        double ppm)
+    {
+        return PropagationModel.CoverageSamples(surveyPoints, width, height, ppm, zones: zones, wallSegments: wallSegments)
+            .Select(p => BestSignal(transmitters, p, obstacles, wallSegments, ppm))
+            .ToList();
+    }
+
+    /// <summary>
     /// computes coverage statistics for the optimized heatmap (physical model).
-    /// samples a grid of points and applies the Log-Distance Path Loss model.
+    /// samples the same area of interest as CalculateRealStats (PropagationModel.CoverageSamples),
+    /// so the Before/After percentages describe the same surface.
     /// </summary>
     public CoverageStats CalculateOptimizedStats(
         Point routerPosition,
-        List<MapElement> obstacles,
+        List<MapElement> elements,
         StrokeCollection drawnWalls,
+        IReadOnlyList<SurveyPoint> surveyPoints,
         int width, int height,
-        double pixelsPerMeter)
+        double pixelsPerMeter,
+        IReadOnlyList<OptimizationZone>? zones = null)
     {
-        var wallSegments = ExtractWallSegments(drawnWalls);
-        double ppm = pixelsPerMeter > 1.0 ? pixelsPerMeter : 50.0;
-        const int step = 8;
+        var wallSegments = PropagationModel.ExtractWallSegments(drawnWalls);
+        var obstacles = elements.Where(e => e.Type != ElementType.Router).ToList();
+        double ppm = PropagationModel.NormalizeScale(pixelsPerMeter);
 
-        int total = 0, excellent = 0, good = 0, fair = 0, poor = 0, dead = 0;
-        double signalSum = 0, signalSumSq = 0;
-        double wallCountSum = 0;
-
-        for (int y = 0; y < height; y += step)
-        for (int x = 0; x < width; x += step)
-        {
-            double distM = Distance(routerPosition, new Point(x, y)) / ppm;
-            if (_maxRangeM > 0 && distM >= _maxRangeM) continue;
-
-            double signal = _isMlo
-                ? Math.Max(
-                    CalcSignalForBand(routerPosition, new Point(x, y), obstacles, wallSegments, ppm, 2.4, 2.8, 5.0, 20.0),
-                    Math.Max(
-                        CalcSignalForBand(routerPosition, new Point(x, y), obstacles, wallSegments, ppm, 5.0, 3.3, 8.0, 26.0),
-                        CalcSignalForBand(routerPosition, new Point(x, y), obstacles, wallSegments, ppm, 6.0, 3.7, 12.0, 26.0)))
-                : CalculateSignalAtPoint(routerPosition, new Point(x, y), obstacles, wallSegments, ppm);
-
-            // count wall crossings for this point
-            double wallAtten = GetObstacleAttenuationStatic(routerPosition.X, routerPosition.Y, x, y, obstacles, wallSegments);
-            double wallCount = wallAtten / Math.Max(1.0, _wallPenaltyDbm);
-
-            total++;
-            signalSum   += signal;
-            signalSumSq += signal * signal;
-            wallCountSum += wallCount;
-
-            if      (signal > -55) excellent++;
-            else if (signal > -70) good++;
-            else if (signal > -80) fair++;
-            else if (signal > -90) poor++;
-            else                   dead++;
-        }
-
-        if (total == 0) return new CoverageStats(0, 0, 0, 0, 0, -100, 0, 0, 0);
-
-        double avg     = signalSum / total;
-        double variance = signalSumSq / total - avg * avg;
-        double stdDev  = Math.Sqrt(Math.Max(0, variance));
-        // uniformity: 100% means 0 std dev (perfect), drops as variance increases
-        double uniformity = Math.Max(0, 100.0 - stdDev * 3.0);
-
-        return new CoverageStats(
-            ExcellentPercent: excellent * 100.0 / total,
-            GoodPercent:      good      * 100.0 / total,
-            FairPercent:      fair      * 100.0 / total,
-            PoorPercent:      poor      * 100.0 / total,
-            DeadZonePercent:  dead      * 100.0 / total,
-            AverageSignal:    avg,
-            UniformityScore:  uniformity,
-            AvgWallCount:     wallCountSum / total,
-            TotalSamples:     total);
+        var samples = SimulateCoverage([routerPosition], surveyPoints, zones, obstacles, wallSegments, width, height, ppm);
+        return PropagationModel.BuildStats(samples, hasWallCount: true);
     }
 
     /// <summary>
     /// computes coverage statistics for the real heatmap (IDW from survey points).
     /// used for the "before" comparison prior to optimization.
+    /// uses PropagationModel.EstimateIdw, the exact function the normal heatmap draws with.
     /// </summary>
     public static CoverageStats CalculateRealStats(
         List<HeatmapPoint> points,
-        List<MapElement> obstacles,
+        List<MapElement> elements,
         StrokeCollection drawnWalls,
+        IReadOnlyList<SurveyPoint> surveyPoints,
         int width, int height,
-        double pixelsPerMeter)
+        double pixelsPerMeter,
+        WifiBand band,
+        IReadOnlyList<OptimizationZone>? zones = null)
     {
         if (points == null || points.Count == 0)
             return new CoverageStats(0, 0, 0, 0, 0, -100, 0, 0, 0);
 
-        const double idwPower = 3.0;
-        double ppm = pixelsPerMeter > 1.0 ? pixelsPerMeter : 50.0;
-        const int step = 8;
+        var wallSegments = PropagationModel.ExtractWallSegments(drawnWalls);
+        var obstacles = elements.Where(e => e.Type != ElementType.Router).ToList();
+        double ppm = PropagationModel.NormalizeScale(pixelsPerMeter);
+        var profile = PropagationModel.ProfileFor(band);
 
-        var wallSegs = ExtractWallSegmentsStatic(drawnWalls);
+        var samples = PropagationModel.CoverageSamples(surveyPoints, width, height, ppm, zones: zones, wallSegments: wallSegments)
+            .Select(p => (PropagationModel.EstimateIdw(p.X, p.Y, points, obstacles, wallSegments, ppm, profile), 0))
+            .ToList();
 
-        int total = 0, excellent = 0, good = 0, fair = 0, poor = 0, dead = 0;
-        double signalSum = 0, signalSumSq = 0;
-
-        for (int y = 0; y < height; y += step)
-        for (int x = 0; x < width; x += step)
-        {
-            double numerator = 0, denominator = 0;
-            foreach (var p in points)
-            {
-                double distPx = Math.Sqrt(Math.Pow(x - p.X, 2) + Math.Pow(y - p.Y, 2));
-                if (distPx < 1.0) distPx = 1.0;
-                double wallPenalty = GetObstacleAttenuationStatic(x, y, p.X, p.Y, obstacles, wallSegs);
-                double airLoss = (distPx / ppm) * 2.5;
-                double effectiveSignal = p.SignalStrength - wallPenalty - airLoss;
-                double weight = 1.0 / Math.Pow(distPx, idwPower);
-                numerator  += weight * effectiveSignal;
-                denominator += weight;
-            }
-            double signal = denominator > 0 ? numerator / denominator : -100;
-            if (signal < -95) continue;
-
-            total++;
-            signalSum   += signal;
-            signalSumSq += signal * signal;
-
-            if      (signal > -55) excellent++;
-            else if (signal > -70) good++;
-            else if (signal > -80) fair++;
-            else if (signal > -90) poor++;
-            else                   dead++;
-        }
-
-        if (total == 0) return new CoverageStats(0, 0, 0, 0, 0, -100, 0, 0, 0);
-
-        double avg      = signalSum / total;
-        double variance = signalSumSq / total - avg * avg;
-        double stdDev   = Math.Sqrt(Math.Max(0, variance));
-        double uniformity = Math.Max(0, 100.0 - stdDev * 3.0);
-
-        return new CoverageStats(
-            ExcellentPercent: excellent * 100.0 / total,
-            GoodPercent:      good      * 100.0 / total,
-            FairPercent:      fair      * 100.0 / total,
-            PoorPercent:      poor      * 100.0 / total,
-            DeadZonePercent:  dead      * 100.0 / total,
-            AverageSignal:    avg,
-            UniformityScore:  uniformity,
-            AvgWallCount:     0,   // real stats have no fixed router position
-            TotalSamples:     total);
+        // real stats have no fixed router position, so there is no wall count
+        return PropagationModel.BuildStats(samples, hasWallCount: false);
     }
 
-    private static List<(double X1, double Y1, double X2, double Y2)> ExtractWallSegmentsStatic(
-        StrokeCollection strokes)
-    {
-        var list = new List<(double, double, double, double)>();
-        if (strokes == null) return list;
-        foreach (var stroke in strokes)
-        {
-            var pts = stroke.StylusPoints;
-            for (int i = 0; i < pts.Count - 1; i++)
-                list.Add((pts[i].X, pts[i].Y, pts[i + 1].X, pts[i + 1].Y));
-        }
-        return list;
-    }
-
-    private static double GetObstacleAttenuationStatic(
-        double x1, double y1, double x2, double y2,
-        List<MapElement> obstacles,
-        List<(double X1, double Y1, double X2, double Y2)> wallSegments)
-    {
-        double total = 0;
-        const double r = 20.0;
-        if (obstacles != null)
-            foreach (var obs in obstacles)
-                if (LineIntersectsCircleStatic(x1, y1, x2, y2, obs.X + r, obs.Y + r, r))
-                    total += obs.SignalPenalty;
-        if (wallSegments != null)
-            foreach (var w in wallSegments)
-                if (LinesIntersectStatic(x1, y1, x2, y2, w.X1, w.Y1, w.X2, w.Y2))
-                    total += 10.0;
-        return total;
-    }
-
-    private static bool LinesIntersectStatic(
-        double x1, double y1, double x2, double y2,
-        double x3, double y3, double x4, double y4)
-    {
-        double d = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
-        if (Math.Abs(d) < 1e-10) return false;
-        double t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / d;
-        double u = -((x1 - x2) * (y1 - y3) - (y1 - y2) * (x1 - x3)) / d;
-        return t > 0 && t < 1 && u > 0 && u < 1;
-    }
-
-    private static bool LineIntersectsCircleStatic(
-        double x1, double y1, double x2, double y2,
-        double cx, double cy, double r)
-    {
-        double dx = x2 - x1, dy = y2 - y1;
-        double lenSq = dx * dx + dy * dy;
-        if (lenSq == 0) return (cx-x1)*(cx-x1)+(cy-y1)*(cy-y1) <= r*r;
-        double t = Math.Max(0, Math.Min(1, ((cx-x1)*dx+(cy-y1)*dy)/lenSq));
-        return (cx-(x1+t*dx))*(cx-(x1+t*dx))+(cy-(y1+t*dy))*(cy-(y1+t*dy)) <= r*r;
-    }
+    private static double Distance(Point a, Point b)
+        => Math.Sqrt((a.X - b.X) * (a.X - b.X) + (a.Y - b.Y) * (a.Y - b.Y));
 }

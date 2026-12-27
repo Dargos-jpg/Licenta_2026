@@ -41,7 +41,7 @@ public partial class DoctorPanelView : UserControl
         {
             if (Report == null) return;
             DrawInterferenceChart(Report);
-            bool is24 = Report.FrequencyBand.Contains("2.4") || Report.CurrentChannel <= 14;
+            bool is24 = Report.FrequencyBand.Contains("2.4"); // band comes from the real frequency (v2.2), channel numbers alone are ambiguous on 6 GHz
             if (is24) DrawChannelOverlap(Report);
         };
     }
@@ -109,7 +109,7 @@ public partial class DoctorPanelView : UserControl
         DrawInterferenceChart(report);
 
         // spectrum is only visible for 2.4 GHz
-        bool is24 = report.FrequencyBand.Contains("2.4") || report.CurrentChannel <= 14;
+        bool is24 = report.FrequencyBand.Contains("2.4");
         SpectrumContainer.Visibility = is24 ? Visibility.Visible : Visibility.Collapsed;
         if (is24) DrawChannelOverlap(report);
 
@@ -259,8 +259,7 @@ public partial class DoctorPanelView : UserControl
         if (w < 20 || h < 10) return;
 
         // only relevant for the 2.4 GHz band
-        bool is24GHz = report.FrequencyBand.Contains("2.4") ||
-                       report.CurrentChannel <= 14;
+        bool is24GHz = report.FrequencyBand.Contains("2.4");
         if (!is24GHz) return;
 
         // frequency range: 2401-2485 MHz (covers all 13 channels and bandwidth edges)

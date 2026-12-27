@@ -5,8 +5,8 @@
         Height="423" Width="497"
         WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize"
-        Background="#0D0D0F"
-        BorderBrush="#2A2A35"
+        Background="#1F1F1F"
+        BorderBrush="#2B2B2B"
         BorderThickness="1">
 
     <Grid>
@@ -21,25 +21,25 @@
 
         <!-- ── Header ── -->
         <Border Grid.Row="0"
-                Background="#151518"
-                BorderBrush="#2A2A35"
+                Background="#252526"
+                BorderBrush="#2B2B2B"
                 BorderThickness="0,0,0,1"
                 Padding="20,14">
             <StackPanel Orientation="Horizontal">
                 <Ellipse Width="7" Height="7" VerticalAlignment="Center" Margin="0,0,10,0">
                     <Ellipse.Fill>
-                        <SolidColorBrush Color="#3B82F6"/>
+                        <SolidColorBrush Color="#0078D4"/>
                     </Ellipse.Fill>
                     <Ellipse.Effect>
-                        <DropShadowEffect Color="#3B82F6" BlurRadius="8" ShadowDepth="0"/>
+                        <DropShadowEffect Color="#0078D4" BlurRadius="8" ShadowDepth="0"/>
                     </Ellipse.Effect>
                 </Ellipse>
                 <TextBlock Text="CALIBRARE SCARĂ"
                            FontSize="10" FontFamily="Consolas" FontWeight="Bold"
-                           Foreground="#3B82F6" VerticalAlignment="Center"/>
+                           Foreground="#0078D4" VerticalAlignment="Center"/>
                 <TextBlock Text=" · Distanță reală"
                            FontSize="10" FontFamily="Consolas"
-                           Foreground="#5A5A72" VerticalAlignment="Center"/>
+                           Foreground="#8B8B8B" VerticalAlignment="Center"/>
             </StackPanel>
         </Border>
 
@@ -49,12 +49,12 @@
             <!-- Instrucțiune -->
             <TextBlock Text="Ai desenat o linie pe hartă. Introdu distanța reală corespunzătoare."
                        FontSize="12" FontFamily="Segoe UI"
-                       Foreground="#8888AA" TextWrapping="Wrap"
+                       Foreground="#ABABAB" TextWrapping="Wrap"
                        Margin="0,0,0,20" LineHeight="18"/>
 
             <!-- Input row -->
-            <Border Background="#151518" CornerRadius="8"
-                    BorderBrush="#2A2A35" BorderThickness="1"
+            <Border Background="#252526" CornerRadius="8"
+                    BorderBrush="#2B2B2B" BorderThickness="1"
                     Padding="16,12" Margin="0,0,0,16">
                 <Grid>
                     <Grid.ColumnDefinitions>
@@ -64,9 +64,9 @@
                     </Grid.ColumnDefinitions>
                     <StackPanel Grid.Column="0" VerticalAlignment="Center">
                         <TextBlock Text="DISTANȚA REALĂ" FontSize="8" FontFamily="Consolas"
-                                   FontWeight="Bold" Foreground="#5A5A72" Margin="0,0,0,4"/>
+                                   FontWeight="Bold" Foreground="#8B8B8B" Margin="0,0,0,4"/>
                         <TextBlock Text="Cât măsoară linia trasată în realitate?"
-                                   FontSize="11" FontFamily="Segoe UI" Foreground="#8888AA"/>
+                                   FontSize="11" FontFamily="Segoe UI" Foreground="#ABABAB"/>
                     </StackPanel>
                     <TextBox x:Name="MetersInput"
                              Grid.Column="1"
@@ -76,11 +76,11 @@
                              VerticalContentAlignment="Center"
                              HorizontalContentAlignment="Center"
                              Text="5.0"
-                             Background="#0D0D0F"
-                             Foreground="#F0F0F5"
-                             BorderBrush="#3B82F6"
+                             Background="#1F1F1F"
+                             Foreground="#E7E7E7"
+                             BorderBrush="#0078D4"
                              BorderThickness="1"
-                             CaretBrush="#3B82F6"
+                             CaretBrush="#0078D4"
                              Margin="12,0,0,0">
                         <TextBox.Resources>
                             <Style TargetType="Border">
@@ -92,19 +92,19 @@
                                Text="m"
                                FontSize="14" FontFamily="Consolas"
                                FontWeight="Bold"
-                               Foreground="#5A5A72"
+                               Foreground="#8B8B8B"
                                VerticalAlignment="Center"
                                Margin="8,0,0,0"/>
                 </Grid>
             </Border>
 
             <!-- Exemple card -->
-            <Border Background="#1A1A2A" CornerRadius="6"
-                    BorderBrush="#2A2A35" BorderThickness="1"
+            <Border Background="#313131" CornerRadius="6"
+                    BorderBrush="#2B2B2B" BorderThickness="1"
                     Padding="14,10">
                 <StackPanel>
                     <TextBlock Text="EXEMPLE COMUNE" FontSize="8" FontFamily="Consolas"
-                               FontWeight="Bold" Foreground="#3B82F6" Margin="0,0,0,8"/>
+                               FontWeight="Bold" Foreground="#0078D4" Margin="0,0,0,8"/>
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
@@ -112,33 +112,33 @@
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
                         <!-- Col 1 -->
-                        <Border Grid.Column="0" Background="#0D0D14" CornerRadius="4"
+                        <Border Grid.Column="0" Background="#181818" CornerRadius="4"
                                 Padding="8,6" Margin="0,0,4,0">
                             <StackPanel>
                                 <TextBlock Text="Perete" FontSize="10" FontFamily="Consolas"
-                                           Foreground="#5A5A72"/>
+                                           Foreground="#8B8B8B"/>
                                 <TextBlock Text="4–5 m" FontSize="13" FontWeight="Bold"
-                                           FontFamily="Consolas" Foreground="#F0F0F5"/>
+                                           FontFamily="Consolas" Foreground="#E7E7E7"/>
                             </StackPanel>
                         </Border>
                         <!-- Col 2 -->
-                        <Border Grid.Column="1" Background="#0D0D14" CornerRadius="4"
+                        <Border Grid.Column="1" Background="#181818" CornerRadius="4"
                                 Padding="8,6" Margin="0,0,4,0">
                             <StackPanel>
                                 <TextBlock Text="Cameră" FontSize="10" FontFamily="Consolas"
-                                           Foreground="#5A5A72"/>
+                                           Foreground="#8B8B8B"/>
                                 <TextBlock Text="3–6 m" FontSize="13" FontWeight="Bold"
-                                           FontFamily="Consolas" Foreground="#F0F0F5"/>
+                                           FontFamily="Consolas" Foreground="#E7E7E7"/>
                             </StackPanel>
                         </Border>
                         <!-- Col 3 -->
-                        <Border Grid.Column="2" Background="#0D0D14" CornerRadius="4"
+                        <Border Grid.Column="2" Background="#181818" CornerRadius="4"
                                 Padding="8,6">
                             <StackPanel>
                                 <TextBlock Text="Ușă" FontSize="10" FontFamily="Consolas"
-                                           Foreground="#5A5A72"/>
+                                           Foreground="#8B8B8B"/>
                                 <TextBlock Text="~0.9 m" FontSize="13" FontWeight="Bold"
-                                           FontFamily="Consolas" Foreground="#F0F0F5"/>
+                                           FontFamily="Consolas" Foreground="#E7E7E7"/>
                             </StackPanel>
                         </Border>
                     </Grid>
@@ -148,8 +148,8 @@
 
         <!-- ── Footer Buttons ── -->
         <Border Grid.Row="2"
-                Background="#0A0A10"
-                BorderBrush="#2A2A35"
+                Background="#181818"
+                BorderBrush="#2B2B2B"
                 BorderThickness="0,1,0,0"
                 Padding="20,12">
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
@@ -161,12 +161,12 @@
                         Margin="0,0,8,0">
                     <Button.Style>
                         <Style TargetType="Button">
-                            <Setter Property="Background" Value="#1A1A1F"/>
-                            <Setter Property="Foreground" Value="#8888AA"/>
+                            <Setter Property="Background" Value="#2A2A2A"/>
+                            <Setter Property="Foreground" Value="#ABABAB"/>
                             <Setter Property="FontFamily" Value="Segoe UI"/>
                             <Setter Property="FontSize"   Value="12"/>
                             <Setter Property="BorderThickness" Value="1"/>
-                            <Setter Property="BorderBrush" Value="#2A2A35"/>
+                            <Setter Property="BorderBrush" Value="#2B2B2B"/>
                             <Setter Property="Template">
                                 <Setter.Value>
                                     <ControlTemplate TargetType="Button">
@@ -180,8 +180,8 @@
                                         </Border>
                                         <ControlTemplate.Triggers>
                                             <Trigger Property="IsMouseOver" Value="True">
-                                                <Setter TargetName="bd" Property="Background" Value="#22222A"/>
-                                                <Setter Property="Foreground" Value="#F0F0F5"/>
+                                                <Setter TargetName="bd" Property="Background" Value="#2B2B2B"/>
+                                                <Setter Property="Foreground" Value="#E7E7E7"/>
                                             </Trigger>
                                         </ControlTemplate.Triggers>
                                     </ControlTemplate>
@@ -197,7 +197,7 @@
                         Click="OK_Click">
                     <Button.Style>
                         <Style TargetType="Button">
-                            <Setter Property="Background" Value="#3B82F6"/>
+                            <Setter Property="Background" Value="#0078D4"/>
                             <Setter Property="Foreground" Value="White"/>
                             <Setter Property="FontFamily" Value="Segoe UI"/>
                             <Setter Property="FontSize"   Value="12"/>
@@ -214,7 +214,7 @@
                                         </Border>
                                         <ControlTemplate.Triggers>
                                             <Trigger Property="IsMouseOver" Value="True">
-                                                <Setter TargetName="bd" Property="Background" Value="#2563EB"/>
+                                                <Setter TargetName="bd" Property="Background" Value="#026EC1"/>
                                             </Trigger>
                                         </ControlTemplate.Triggers>
                                     </ControlTemplate>

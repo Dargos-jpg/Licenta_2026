@@ -18,6 +18,12 @@
         public double Y { get; set; }
 
         /// <summary>
+        /// only for routers (v2.10): the scanned network this router broadcasts (SSID, BSSIDs, bands,
+        /// WiFi standard). null = an unlinked router, used as the current router of any network.
+        /// </summary>
+        public RouterLink? Network { get; set; }
+
+        /// <summary>
         /// the WiFi signal attenuation caused by this obstacle (in dBm).
         /// </summary>
         public int SignalPenalty

@@ -37,43 +37,69 @@ namespace WifiSignalOptimizer.Services
         }
 
         /// <summary>
+        /// result of reading a project file: the data, the restored sketch and whether the file used
+        /// the old format (just a list of survey points, before the full ProjectData existed).
+        /// </summary>
+        private sealed record ParsedProject(ProjectData Data, StrokeCollection? Strokes, bool IsLegacy);
+
+        /// <summary>
+        /// parses a project file in either format. the root token decides the format:
+        ///   object -> full ProjectData, array -> old List&lt;SurveyPoint&gt;.
+        /// before v2.6 the file was always deserialized as ProjectData first, which throws on an
+        /// array, so the old-format fallback was never reached and those files failed to load.
+        /// returns null when the file contains no usable data.
+        /// </summary>
+        private static ParsedProject? ParseProjectJson(string jsonString)
+        {
+            using var doc = JsonDocument.Parse(jsonString);
+
+            // 1. old format: just the survey points
+            if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                var oldPoints = doc.RootElement.Deserialize<List<SurveyPoint>>();
+                if (oldPoints == null || oldPoints.Count == 0) return null;
+                return new ParsedProject(new ProjectData
+                {
+                    SurveyPoints   = oldPoints,
+                    MapElements    = [],
+                    PixelsPerMeter = 50.0,
+                    IsCalibrated   = false
+                }, null, IsLegacy: true);
+            }
+
+            // 2. full project
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+            var projectData = doc.RootElement.Deserialize<ProjectData>();
+            if (projectData == null) return null;
+
+            // 3. reconstruct the StrokeCollection from the ISF Base64
+            StrokeCollection? strokes = null;
+            if (!string.IsNullOrEmpty(projectData.SketchIsfBase64))
+            {
+                try
+                {
+                    byte[] isfBytes = Convert.FromBase64String(projectData.SketchIsfBase64);
+                    using var ms = new MemoryStream(isfBytes);
+                    strokes = new StrokeCollection(ms);
+                }
+                catch { /* corrupt ISF, continue without the sketch */ }
+            }
+
+            return new ParsedProject(projectData, strokes, IsLegacy: false);
+        }
+
+        /// <summary>
         /// loads a project directly from a known path without showing the open dialog.
         /// </summary>
         public (ProjectData? data, StrokeCollection? strokes) LoadProjectFromPath(string filePath)
         {
             try
             {
-                string jsonString = File.ReadAllText(filePath);
-                var projectData = JsonSerializer.Deserialize<ProjectData>(jsonString);
-
-                if (projectData != null)
-                {
-                    StrokeCollection? strokes = null;
-                    if (!string.IsNullOrEmpty(projectData.SketchIsfBase64))
-                    {
-                        try
-                        {
-                            byte[] isfBytes = Convert.FromBase64String(projectData.SketchIsfBase64);
-                            using var ms = new MemoryStream(isfBytes);
-                            strokes = new StrokeCollection(ms);
-                        }
-                        catch { }
-                    }
-                    SaveLastProjectPath(filePath);
-                    return (projectData, strokes);
-                }
-
-                var oldPoints = JsonSerializer.Deserialize<List<SurveyPoint>>(jsonString);
-                if (oldPoints?.Count > 0)
+                var parsed = ParseProjectJson(File.ReadAllText(filePath));
+                if (parsed != null)
                 {
                     SaveLastProjectPath(filePath);
-                    return (new ProjectData
-                    {
-                        SurveyPoints = oldPoints,
-                        MapElements  = [],
-                        PixelsPerMeter = 50.0,
-                        IsCalibrated = false
-                    }, null);
+                    return (parsed.Data, parsed.Strokes);
                 }
             }
             catch (Exception ex)
@@ -93,7 +119,11 @@ namespace WifiSignalOptimizer.Services
             double pixelsPerMeter,
             bool isCalibrated,
             StrokeCollection? sketchStrokes = null,
-            BitmapSource? sketchPng = null)
+            BitmapSource? sketchPng = null,
+            string? selectedSsid = null,
+            WifiBand? selectedBand = null,
+            List<OptimizationZone>? zones = null,
+            List<CandidateSpot>? candidateSpots = null)
         {
             var saveDialog = new SaveFileDialog
             {
@@ -132,7 +162,11 @@ namespace WifiSignalOptimizer.Services
                     PixelsPerMeter = pixelsPerMeter,
                     IsCalibrated = isCalibrated,
                     SketchIsfBase64 = isfBase64,
-                    SketchPngBase64 = pngBase64
+                    SketchPngBase64 = pngBase64,
+                    SelectedSsid = selectedSsid,
+                    SelectedBand = selectedBand,
+                    Zones = zones ?? [],
+                    CandidateSpots = candidateSpots ?? []
                 };
 
                 var options = new JsonSerializerOptions { WriteIndented = true };
@@ -143,6 +177,7 @@ namespace WifiSignalOptimizer.Services
                 // detailed message with what was saved
                 var parts = new List<string> { $"{points.Count} puncte WiFi" };
                 if (mapElements.Count > 0) parts.Add($"{mapElements.Count} obstacole");
+                if (pngBase64 != null) parts.Add("planul casei");
                 if (isfBase64 != null) parts.Add("schiță vectorială");
                 if (isCalibrated) parts.Add($"calibrare ({pixelsPerMeter:F1} px/m)");
 
@@ -172,55 +207,30 @@ namespace WifiSignalOptimizer.Services
 
             try
             {
-                string jsonString = File.ReadAllText(openDialog.FileName);
+                var parsed = ParseProjectJson(File.ReadAllText(openDialog.FileName));
+                if (parsed == null) return (null, null);
 
-                // try the new format (full ProjectData)
-                var projectData = JsonSerializer.Deserialize<ProjectData>(jsonString);
-
-                if (projectData != null)
+                if (parsed.IsLegacy)
                 {
-                    // reconstruct the StrokeCollection from the ISF Base64
-                    StrokeCollection? strokes = null;
-                    if (!string.IsNullOrEmpty(projectData.SketchIsfBase64))
-                    {
-                        try
-                        {
-                            byte[] isfBytes = Convert.FromBase64String(projectData.SketchIsfBase64);
-                            using var ms = new MemoryStream(isfBytes);
-                            strokes = new StrokeCollection(ms);
-                        }
-                        catch { /* corrupt ISF, continue without the sketch */ }
-                    }
-
-                    var parts = new List<string> { $"{projectData.SurveyPoints.Count} puncte WiFi" };
-                    if (projectData.MapElements.Count > 0) parts.Add($"{projectData.MapElements.Count} obstacole");
-                    if (strokes != null) parts.Add("schiță vectorială");
-                    if (projectData.IsCalibrated) parts.Add($"calibrare ({projectData.PixelsPerMeter:F1} px/m)");
+                    MessageBox.Show(
+                        $"Am încărcat {parsed.Data.SurveyPoints.Count} puncte (format vechi, fără calibrare sau schiță).",
+                        "Compatibilitate", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+                else
+                {
+                    var data  = parsed.Data;
+                    var parts = new List<string> { $"{data.SurveyPoints?.Count ?? 0} puncte WiFi" };
+                    if (data.MapElements?.Count > 0) parts.Add($"{data.MapElements.Count} obstacole");
+                    if (parsed.Strokes != null) parts.Add("schiță vectorială");
+                    if (data.IsCalibrated) parts.Add($"calibrare ({data.PixelsPerMeter:F1} px/m)");
 
                     MessageBox.Show(
                         $"Proiect încărcat!\n\nConținut: {string.Join(", ", parts)}.",
                         "Încărcare Completă", MessageBoxButton.OK, MessageBoxImage.Information);
-
-                    SaveLastProjectPath(openDialog.FileName);
-                    return (projectData, strokes);
                 }
 
-                // fallback: old file with just a List<SurveyPoint>
-                var oldPoints = JsonSerializer.Deserialize<List<SurveyPoint>>(jsonString);
-                if (oldPoints != null && oldPoints.Count > 0)
-                {
-                    MessageBox.Show(
-                        $"Am încărcat {oldPoints.Count} puncte (format vechi, fără calibrare sau schiță).",
-                        "Compatibilitate", MessageBoxButton.OK, MessageBoxImage.Information);
-
-                    return (new ProjectData
-                    {
-                        SurveyPoints = oldPoints,
-                        MapElements = [],
-                        PixelsPerMeter = 50.0,
-                        IsCalibrated = false
-                    }, null);
-                }
+                SaveLastProjectPath(openDialog.FileName);
+                return (parsed.Data, parsed.Strokes);
             }
             catch (Exception ex)
             {

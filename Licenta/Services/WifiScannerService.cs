@@ -90,7 +90,8 @@ public sealed class WifiScannerService : IWifiScannerService
                             SSID            = network.Ssid.ToString(),
                             BSSID           = network.Bssid?.ToString() ?? "00:00:00:00:00:00",
                             SignalStrength   = network.SignalStrength,
-                            Channel         = GetChannelFromFrequency(network.Frequency)
+                            Channel         = GetChannelFromFrequency(network.Frequency),
+                            FrequencyMhz    = network.Frequency / 1000   // kHz -> MHz, needed for 6 GHz detection
                         });
                     }
                     catch (Exception ex)
@@ -100,29 +101,32 @@ public sealed class WifiScannerService : IWifiScannerService
                 }
             });
 
-            // deduplicate: keep the strongest signal per SSID+band combination.
-            // the same SSID on 2.4 GHz and 5 GHz is kept as separate entries so
-            // Doctor WiFi can analyze each band independently.
+            // keep every access point (one entry per BSSID).
+            // a building with several routers/extenders broadcasting the same SSID shows
+            // each AP separately; the heatmap later picks the strongest AP per point.
+            // only exact duplicates of the same BSSID (reported twice by the driver) are merged.
             var deduped = networks
-                .GroupBy(n => $"{n.SSID}|{(n.Channel > 177 ? "6GHz" : n.Channel > 14 ? "5GHz" : "2.4GHz")}")
+                .GroupBy(n => n.BSSID)
                 .Select(g => g.OrderByDescending(n => n.SignalStrength).First())
                 .OrderByDescending(n => n.SignalStrength)
                 .ToList();
 
+            // an empty list is a real result (adapter off, no networks nearby).
+            // before v2.6 the scanner then returned random simulated networks while IsSimulated
+            // stayed false, so fake readings were recorded as real measurements
             if (deduped.Count == 0)
-            {
                 System.Diagnostics.Debug.WriteLine(
                     "BSS list empty after active scan — adapter may be disabled or no networks nearby.");
-                return await ScanSimulatedNetworksAsync();
-            }
 
             _lastScanResults = deduped;
             return _lastScanResults.AsReadOnly();
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine($"Real scan failed: {ex.Message}. Using fallback.");
-            return await ScanSimulatedNetworksAsync();
+            // same reason: report the error (the view model shows "Eroare la scanare: ...")
+            // instead of silently switching to simulated data
+            System.Diagnostics.Debug.WriteLine($"Real scan failed: {ex.Message}.");
+            throw;
         }
     }
 
@@ -181,7 +185,8 @@ public sealed class WifiScannerService : IWifiScannerService
                        (i > 7 ? $"_{i}" : ""),
                 BSSID = bssid,
                 SignalStrength = random.Next(-90, -30),
-                Channel = channel
+                Channel = channel,
+                FrequencyMhz = is5GHz ? 5000 + channel * 5 : 2407 + channel * 5
             };
 
             networks.Add(network);
@@ -194,17 +199,6 @@ public sealed class WifiScannerService : IWifiScannerService
 
     public IReadOnlyList<WifiNetwork> GetLastScanResults() =>
         _lastScanResults.AsReadOnly();
-
-    /// <summary>
-    /// formats a BSSID (PhysicalAddress) as a readable MAC address string
-    /// </summary>
-    private static string FormatBssid(PhysicalAddress bssid)
-    {
-        if (bssid == null)
-            return "00:00:00:00:00:00";
-
-        return string.Join(":", bssid.GetAddressBytes().Select(b => b.ToString("X2")));
-    }
 
     /// <summary>
     /// converts a frequency (kHz) to a channel number
@@ -222,8 +216,8 @@ public sealed class WifiScannerService : IWifiScannerService
             return (frequencyMhz - 2412) / 5 + 1;
         }
 
-        // 5 GHz band (channels 36-165)
-        if (frequencyMhz >= 5170 && frequencyMhz <= 5825)
+        // 5 GHz band (channels 32-177; 169-177 are the newer UNII-4 channels, up to 5885 MHz)
+        if (frequencyMhz >= 5160 && frequencyMhz <= 5885)
         {
             return (frequencyMhz - 5000) / 5;
         }

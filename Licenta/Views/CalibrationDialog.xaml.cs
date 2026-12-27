@@ -16,9 +16,23 @@ public partial class CalibrationDialog : Window
         MetersInput.SelectAll();
     }
 
+    /// <summary>
+    /// parses the distance with either "." or "," as the decimal separator, whatever the Windows locale.
+    /// before v2.6 the current culture was used: on Romanian settings "." is the thousands separator,
+    /// so the default "5.0" was read as 50 m and "4.5" as 45 m (a scale 10x too small).
+    /// </summary>
+    public static bool TryParseMeters(string? text, out double meters)
+    {
+        var normalized = (text ?? "").Trim().Replace(',', '.');
+        return double.TryParse(normalized,
+                               System.Globalization.NumberStyles.AllowDecimalPoint | System.Globalization.NumberStyles.AllowLeadingWhite | System.Globalization.NumberStyles.AllowTrailingWhite,
+                               System.Globalization.CultureInfo.InvariantCulture, out meters)
+               && meters > 0 && double.IsFinite(meters);
+    }
+
     private void OK_Click(object sender, RoutedEventArgs e)
     {
-        if (double.TryParse(MetersInput.Text, out double meters) && meters > 0)
+        if (TryParseMeters(MetersInput.Text, out double meters))
         {
             ResultMeters = meters;
             DialogResult = true;

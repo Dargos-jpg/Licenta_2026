@@ -19,6 +19,7 @@ public partial class SysadminTerminalView : UserControl
     public Func<IReadOnlyList<WifiNetwork>>? GetNetworks { get; set; }
 
     private readonly SysadminCommandService _svc = new();
+    private bool _isRunning;
 
     // color table indexed by TerminalLineType
     private static readonly Dictionary<TerminalLineType, Brush> _colors = new()
@@ -122,6 +123,15 @@ public partial class SysadminTerminalView : UserControl
         var input = InputBox.Text.Trim();
         if (string.IsNullOrEmpty(input)) return;
 
+        // one command at a time: Enter still worked while a command ran (only the button was
+        // disabled), and the second command took over the cancellation token of the first
+        if (_isRunning)
+        {
+            AppendLine("A command is still running — press Ctrl+C or Stop first.", TerminalLineType.Warning);
+            return;
+        }
+        _isRunning = true;
+
         // update history
         if (_history.Count == 0 || _history[^1] != input)
             _history.Add(input);
@@ -136,14 +146,30 @@ public partial class SysadminTerminalView : UserControl
 
         var networks = GetNetworks?.Invoke() ?? [];
 
-        await foreach (var line in _svc.ExecuteAsync(input, networks))
+        try
         {
-            if (line.Text == "__CLEAR__")
+            await foreach (var line in _svc.ExecuteAsync(input, networks))
             {
-                ClearOutput();
-                continue;
+                if (line.Text == "__CLEAR__")
+                {
+                    ClearOutput();
+                    continue;
+                }
+                AppendLine(line.Text, line.Type);
             }
-            AppendLine(line.Text, line.Type);
+        }
+        catch (OperationCanceledException)
+        {
+            // Ctrl+C / Stop: the cancelled read throws; before v2.6 this escaped the async void
+            // handler and closed the whole application. "^C" was already printed.
+        }
+        catch (Exception ex)
+        {
+            AppendLine($"Error: {ex.Message}", TerminalLineType.Error);
+        }
+        finally
+        {
+            _isRunning = false;
         }
 
         BtnRun.IsEnabled  = true;

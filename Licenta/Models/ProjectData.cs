@@ -19,5 +19,16 @@ namespace WifiSignalOptimizer.Models
 
         // PNG preview of the sketch (Base64), also used as the FloorPlan on reload
         public string? SketchPngBase64 { get; set; } = null;
+
+        // network selected when the project was saved (v2.2), restored on load so the
+        // heatmap is regenerated for the same network and band (null in older projects)
+        public string? SelectedSsid { get; set; } = null;
+        public WifiBand? SelectedBand { get; set; } = null;
+
+        // optimization zones drawn by the user (v2.3): priority, ignored, forbidden for the router
+        public List<OptimizationZone> Zones { get; set; } = [];
+
+        // possible router spots marked by the user (v2.4)
+        public List<CandidateSpot> CandidateSpots { get; set; } = [];
     }
 }

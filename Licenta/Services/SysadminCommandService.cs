@@ -46,6 +46,9 @@ public class SysadminCommandService
         ["ipconfig"]= ["/all", "/flushdns", "/release", "/renew"],
     };
 
+    // characters cmd.exe treats as operators or quoting
+    private static readonly char[] ShellMetaChars = ['&', '|', '<', '>', '^', '"', '%', '\r', '\n'];
+
     private CancellationTokenSource? _cts;
 
     public bool IsRunning => _cts != null && !_cts.IsCancellationRequested;
@@ -69,6 +72,15 @@ public class SysadminCommandService
 
         var cmd = parts[0].ToLowerInvariant();
         var args = parts.Skip(1).ToArray();
+
+        // arguments end up in "cmd.exe /c ...": an operator in them would run a second command
+        // ("ping x & del ...", elevated for adapter enable/disable). rejected since v2.6
+        if (args.FirstOrDefault(a => a.IndexOfAny(ShellMetaChars) >= 0) is string unsafeArg)
+        {
+            yield return new TerminalLine($"Invalid character in '{unsafeArg}'. Shell operators (& | < > ^ \" %) are not allowed.", TerminalLineType.Error);
+            _cts = null;
+            yield break;
+        }
 
         switch (cmd)
         {
@@ -159,10 +171,12 @@ public class SysadminCommandService
         _cts = null;
     }
 
-    // streams shell output line by line
+    // streams shell output line by line.
+    // stderr is merged into stdout (2>&1): reading stdout to the end first and stderr afterwards
+    // can deadlock when the process fills the stderr pipe buffer while we still wait on stdout
     private static async IAsyncEnumerable<TerminalLine> ShellStreamAsync(string command, [EnumeratorCancellation] CancellationToken ct)
     {
-        var psi = new ProcessStartInfo("cmd.exe", $"/c chcp 65001 >nul & {command}")
+        var psi = new ProcessStartInfo("cmd.exe", $"/c chcp 65001 >nul & {command} 2>&1")
         {
             CreateNoWindow         = true,
             UseShellExecute        = false,
@@ -367,6 +381,12 @@ public class SysadminCommandService
                     yield return new TerminalLine("Usage: dns set <primary-ip> [secondary-ip]", TerminalLineType.Warning);
                     yield break;
                 }
+                // only real IP addresses reach netsh
+                if (!IPAddress.TryParse(primary, out _) || (secondary != "" && !IPAddress.TryParse(secondary, out _)))
+                {
+                    yield return new TerminalLine("Invalid IP address. Example: dns set 1.1.1.1 8.8.8.8", TerminalLineType.Error);
+                    yield break;
+                }
                 yield return new TerminalLine("Detecting active WiFi adapter...", TerminalLineType.Info);
                 var wifi = NetworkInterface.GetAllNetworkInterfaces()
                     .FirstOrDefault(n => n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211
@@ -417,10 +437,12 @@ public class SysadminCommandService
             yield break;
         }
 
+        // IPv4 gateway: an IPv6 link-local one (fe80::1%12) is not a valid http:// address
         var gw = NetworkInterface.GetAllNetworkInterfaces()
             .Where(n => n.OperationalStatus == OperationalStatus.Up)
             .SelectMany(n => n.GetIPProperties().GatewayAddresses)
-            .FirstOrDefault()?.Address.ToString();
+            .FirstOrDefault(g => g.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+            ?.Address.ToString();
 
         if (gw == null)
         {

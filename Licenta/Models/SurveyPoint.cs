@@ -55,6 +55,25 @@ public sealed class SurveyPoint
     /// </summary>
     public int SignalStrength => StrongestSignal ?? -100;
 
+    /// <summary>
+    /// signal of a specific network (SSID) on a specific band at this point.
+    /// if several access points broadcast the same SSID (mesh / extenders),
+    /// the strongest one is used, since the client roams to the best AP.
+    /// returns null if the network was not detected here.
+    /// </summary>
+    public int? SignalFor(string? ssid, WifiBand band)
+    {
+        if (string.IsNullOrEmpty(ssid)) return null;
+
+        int? best = null;
+        foreach (var n in DetectedNetworks)
+        {
+            if (n.SSID != ssid || n.Band != band) continue;
+            if (best == null || n.SignalStrength > best) best = n.SignalStrength;
+        }
+        return best;
+    }
+
     public override string ToString() =>
         $"Point ({X:F1}, {Y:F1}) - {DetectedNetworks.Count} networks @ {Timestamp:HH:mm:ss}";
 }

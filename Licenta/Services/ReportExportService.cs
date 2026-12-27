@@ -18,6 +18,25 @@ public static class ReportExportService
         QuestPDF.Settings.License = LicenseType.Community;
     }
 
+    /// <summary>
+    /// makes a network name usable inside a suggested file name. an ssid may contain
+    /// characters windows forbids in file names (/ \ : * ? " &lt; &gt; |) or be empty/hidden;
+    /// before v2.7 such names were put into SaveFileDialog.FileName as-is
+    /// </summary>
+    public static string SafeFileNamePart(string? text, string fallback)
+    {
+        // 1. replace every forbidden character with '_'
+        var invalid = Path.GetInvalidFileNameChars();
+        var cleaned = new string((text ?? "").Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim();
+
+        // 2. windows also refuses names ending in '.' or ' '
+        cleaned = cleaned.TrimEnd('.', ' ');
+
+        // 3. empty (hidden network) -> fallback, very long -> truncated
+        if (cleaned.Length == 0) return fallback;
+        return cleaned.Length > 40 ? cleaned[..40] : cleaned;
+    }
+
     public static void ExportOptimizationReport(CoverageStats before, CoverageStats after)
     {
         var dialog = new SaveFileDialog
@@ -145,10 +164,11 @@ public static class ReportExportService
                     h.Cell().Background("#1A1A1F").Padding(6).Text("DELTA").FontSize(8).Bold().FontColor("#5A5A72").FontFamily("Courier New");
                 });
 
-                void Row(string label, string color, double bVal, double aVal)
+                void Row(string label, string color, double bVal, double aVal, bool higherIsBetter = true)
                 {
                     double delta = aVal - bVal;
-                    bool better = delta >= 0;
+                    // more "poor" or "dead" area is worse (before v2.6 every increase was green)
+                    bool better = higherIsBetter ? delta >= 0 : delta <= 0;
                     table.Cell().Background("#151518").BorderBottom(1).BorderColor("#2A2A35").Padding(5)
                         .Background(color + "18").Text(label).FontSize(9).FontColor(color);
                     table.Cell().Background("#151518").BorderBottom(1).BorderColor("#2A2A35").Padding(5)
@@ -159,11 +179,11 @@ public static class ReportExportService
                         .Text($"{delta:+0;-0;0}%").FontSize(9).FontColor(better ? "#22C55E" : "#EF4444").FontFamily("Courier New");
                 }
 
-                Row("Excelent  (> -50 dBm)", "#22C55E",  before.ExcellentPercent, after.ExcellentPercent);
-                Row("Bun       (-50 / -65 dBm)", "#A3E635", before.GoodPercent,     after.GoodPercent);
-                Row("Acceptabil (-65 / -75 dBm)", "#EAB308", before.FairPercent,    after.FairPercent);
-                Row("Slab      (-75 / -85 dBm)", "#F97316", before.PoorPercent,     after.PoorPercent);
-                Row("Zona moartă (< -85 dBm)",   "#EF4444", before.DeadZonePercent, after.DeadZonePercent);
+                Row("Excelent  (> -55 dBm)", "#22C55E",  before.ExcellentPercent, after.ExcellentPercent);
+                Row("Bun       (-55 / -70 dBm)", "#A3E635", before.GoodPercent,     after.GoodPercent);
+                Row("Acceptabil (-70 / -80 dBm)", "#EAB308", before.FairPercent,    after.FairPercent);
+                Row("Slab      (-80 / -90 dBm)", "#F97316", before.PoorPercent,     after.PoorPercent,     higherIsBetter: false);
+                Row("Zona moartă (≤ -90 dBm)",   "#EF4444", before.DeadZonePercent, after.DeadZonePercent, higherIsBetter: false);
             });
             col.Item().PaddingTop(4)
                 .Text($"Model: Log-Distance Path Loss + Raycasting · {after.TotalSamples:N0} eșantioane evaluate")
@@ -180,7 +200,7 @@ public static class ReportExportService
         {
             Title    = "Exportă Raport PDF",
             Filter   = "Raport PDF (*.pdf)|*.pdf",
-            FileName = $"WiFi_Raport_{report.TargetSSID}_{DateTime.Now:yyyyMMdd_HHmm}.pdf"
+            FileName = $"WiFi_Raport_{SafeFileNamePart(report.TargetSSID, "retea")}_{DateTime.Now:yyyyMMdd_HHmm}.pdf"
         };
 
         if (dialog.ShowDialog() != true) return;

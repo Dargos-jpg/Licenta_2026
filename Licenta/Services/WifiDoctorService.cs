@@ -24,24 +24,43 @@ public class WifiDoctorService : IWifiDoctorService
             EstimatedSnr          = targetNetwork.EstimatedSnr
         };
 
-        // 1. automatic band detection (2.4 GHz vs 5 GHz)
-        bool is5Ghz = targetNetwork.Channel > 14;
-        report.FrequencyBand = is5Ghz ? "5 GHz" : "2.4 GHz";
-        report.BandCharacteristics = is5Ghz
-            ? "Viteză mare, rază scurtă, interferență redusă"
-            : "Viteză moderată, rază mare, interferență ridicată";
+        // 1. automatic band detection (2.4 / 5 / 6 GHz), from the real frequency.
+        //    "is5Ghz" keeps its old meaning in the rest of the analysis: any band without
+        //    overlapping channels (5 and 6 GHz), as opposed to 2.4 GHz
+        var band = targetNetwork.Band;
+        bool is5Ghz = band != WifiBand.Band24;
+        report.FrequencyBand = band.Label();
+        report.BandCharacteristics = band switch
+        {
+            WifiBand.Band6 => "Viteză foarte mare, rază mică, aproape fără interferențe",
+            WifiBand.Band5 => "Viteză mare, rază scurtă, interferență redusă",
+            _              => "Viteză moderată, rază mare, interferență ridicată"
+        };
 
-        // filter the relevant networks (same band only)
-        var relevantNetworks = allNetworks.Where(n =>
-            is5Ghz ? n.Channel > 14 : n.Channel <= 14).ToList();
+        // filter the relevant networks (same band only).
+        // 6 GHz channels reuse the numbers 1-233, so a channel-only filter mixed them with 2.4/5 GHz
+        var relevantNetworks = allNetworks.Where(n => n.Band == band).ToList();
 
-        // 2. channel initialization (different for 2.4 GHz vs 5 GHz)
+        // 2. channel initialization (different for 2.4 / 5 / 6 GHz)
         int[] standardChannels24 = { 1, 6, 11 };
         int[] standardChannels5 = { 36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 136, 140, 149, 153, 157, 161, 165 };
+        // 6 GHz: 20 MHz channels 1, 5, 9 ... 233; Preferred Scanning Channels (PSC) 5, 21, 37 ... 229
+        int[] channels6    = Enumerable.Range(0, 59).Select(i => 1 + 4 * i).ToArray();
+        int[] pscChannels6 = Enumerable.Range(0, 15).Select(i => 5 + 16 * i).ToArray();
 
-        var validChannels = is5Ghz ? standardChannels5 : Enumerable.Range(1, 13).ToArray();
+        var validChannels = band switch
+        {
+            WifiBand.Band6 => channels6,
+            WifiBand.Band5 => standardChannels5,
+            _              => Enumerable.Range(1, 13).ToArray()
+        };
         foreach (int ch in validChannels)
             report.ChannelDetails.Add(new ChannelAnalysis { Channel = ch });
+
+        // the current channel is always analysed: before v2.6 a network on a channel missing from the
+        // list (5 GHz 120-132, 144, 169-177) got no interference penalty and no switch benefit
+        if (report.ChannelDetails.All(c => c.Channel != targetNetwork.Channel))
+            report.ChannelDetails.Add(new ChannelAnalysis { Channel = targetNetwork.Channel });
 
         // 3. neighborhood analysis
         AnalyzeNeighbors(report, targetNetwork, relevantNetworks);
@@ -75,13 +94,26 @@ public class WifiDoctorService : IWifiDoctorService
         ApplyKMeansClustering(report);
 
         // 6. optimal channel determination
-        var recommendedChannels = is5Ghz ? standardChannels5 : standardChannels24;
+        var recommendedChannels = band switch
+        {
+            WifiBand.Band6 => pscChannels6,
+            WifiBand.Band5 => standardChannels5,
+            _              => standardChannels24
+        };
         var bestChannelData = report.ChannelDetails
             .Where(c => recommendedChannels.Contains(c.Channel))
             .OrderBy(c => c.InterferenceScore)
             .FirstOrDefault();
 
         report.BestChannel = bestChannelData?.Channel ?? targetNetwork.Channel;
+
+        // stay on the current channel when it is a recommended one and no other is clearly better:
+        // on a tie (e.g. all three 2.4 GHz channels free) the first in the list won, so the report
+        // advised "switch to channel 1 for ~0% improvement" before v2.6
+        var currentData = report.ChannelDetails.FirstOrDefault(c => c.Channel == targetNetwork.Channel);
+        if (bestChannelData != null && currentData != null && recommendedChannels.Contains(targetNetwork.Channel)
+            && currentData.InterferenceScore <= bestChannelData.InterferenceScore * 1.05 + 1e-9)
+            report.BestChannel = targetNetwork.Channel;
         report.ChannelSwitchBenefit = CalculateChannelSwitchBenefit(report, targetNetwork);
 
         // 7. composite health score calculation
@@ -104,6 +136,9 @@ public class WifiDoctorService : IWifiDoctorService
     /// </summary>
     private void AnalyzeNeighbors(NetworkHealthReport report, WifiNetwork target, List<WifiNetwork> neighbors)
     {
+        // the analysed access point itself is not its own neighbour (before v2.6 a strong own signal
+        // added 10 points of congestion and the network count included it)
+        neighbors = neighbors.Where(n => n.BSSID != target.BSSID).ToList();
         report.TotalNeighbors = neighbors.Count;
 
         // same-channel neighbors (the most dangerous)
@@ -177,12 +212,12 @@ public class WifiDoctorService : IWifiDoctorService
     {
         // Shannon capacity: C = B * log2(1 + SNR_linear)
         // bandwidth per band: 2.4 GHz=20 MHz, 5 GHz=80 MHz (802.11ac/ax), 6 GHz=160 MHz (WiFi 6E)
-        double bandwidthMHz = target.Channel > 177 ? 160.0 : target.Channel > 14 ? 80.0 : 20.0;
+        double bandwidthMHz = target.Band == WifiBand.Band6 ? 160.0 : target.Band == WifiBand.Band5 ? 80.0 : 20.0;
         double snrLinear    = Math.Pow(10.0, target.EstimatedSnr / 10.0);
         double shannonMbps  = bandwidthMHz * Math.Log2(1.0 + snrLinear);
 
         // protocol efficiency: ~65% for 5/6 GHz 802.11ax, ~55% for 2.4 GHz 802.11n/ac
-        double efficiency     = target.Channel > 14 ? 0.65 : 0.55;
+        double efficiency     = target.Band != WifiBand.Band24 ? 0.65 : 0.55;
         int theoreticalSpeed  = (int)(shannonMbps * efficiency);
 
         double congestionFactor = 1.0 - (report.CongestionIndex / 150.0);
@@ -200,14 +235,16 @@ public class WifiDoctorService : IWifiDoctorService
     /// </summary>
     private void DetectSpecificIssues(NetworkHealthReport report, WifiNetwork target, List<WifiNetwork> neighbors, bool is5Ghz)
     {
-        // 1. detect "overcrowded spectrum"
-        if (neighbors.Count(n => n.SignalStrength > -70) > 10)
+        // 1. detect "overcrowded spectrum" (other access points only, as in AnalyzeNeighbors)
+        var others = neighbors.Where(n => n.BSSID != target.BSSID).ToList();
+        int strongOthers = others.Count(n => n.SignalStrength > -70);
+        if (strongOthers > 10)
         {
             report.DetectedIssues.Add(new NetworkIssue
             {
                 Severity = "Ridicată",
                 Title = "Spectru WiFi supraaglomerat",
-                Description = $"Există {neighbors.Count} rețele în zonă, dintre care {neighbors.Count(n => n.SignalStrength > -70)} au semnal puternic.",
+                Description = $"Există {others.Count} alte rețele în zonă, dintre care {strongOthers} au semnal puternic.",
                 Recommendation = "Consideră upgrade la WiFi 6 (802.11ax) care gestionează mai bine congestia."
             });
         }
@@ -224,15 +261,21 @@ public class WifiDoctorService : IWifiDoctorService
             });
         }
 
-        // 3. detect roaming issues (only if there are 2+ APs with the same SSID)
-        var sameSSIDCount = neighbors.Count(n => n.SSID == target.SSID);
-        if (sameSSIDCount > 1)
+        // 3. detect roaming issues (only if there are 2+ APs with the same SSID on this band).
+        //    counted by distinct BSSID: `neighbors` already contains the target itself
+        var accessPointCount = neighbors
+            .Where(n => n.SSID == target.SSID)
+            .Select(n => n.BSSID)
+            .Append(target.BSSID)
+            .Distinct()
+            .Count();
+        if (accessPointCount > 1)
         {
             report.DetectedIssues.Add(new NetworkIssue
             {
                 Severity = "Informativă",
                 Title = "Sistem Multi-AP detectat",
-                Description = $"Există {sameSSIDCount + 1} acces points cu SSID-ul '{target.SSID}'.",
+                Description = $"Există {accessPointCount} access points cu SSID-ul '{target.SSID}' pe {target.Band.Label()}.",
                 Recommendation = "Asigură-te că au setări de roaming identice (802.11k/v/r) pentru tranziții fluide."
             });
         }

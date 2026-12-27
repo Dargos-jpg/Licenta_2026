@@ -1,0 +1,185 @@
+<Window x:Class="WifiSignalOptimizer.Dialogs.RouterLinkDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Routerul tău"
+        Width="520" SizeToContent="Height"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="NoResize"
+        Background="#1F1F1F"
+        BorderBrush="#2B2B2B"
+        BorderThickness="1">
+
+    <Window.Resources>
+        <!-- selectable card, same look as the zone dialog -->
+        <Style x:Key="CardItem" TargetType="ListBoxItem">
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Margin" Value="0,0,0,6"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBoxItem">
+                        <Border x:Name="bd"
+                                Background="#252526"
+                                BorderBrush="#2B2B2B"
+                                BorderThickness="1"
+                                CornerRadius="6"
+                                Padding="12,8">
+                            <ContentPresenter/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#2A2D2E"/>
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="#0078D4"/>
+                                <Setter TargetName="bd" Property="Background" Value="#0F2A43"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="DialogButton" TargetType="Button">
+            <Setter Property="Background" Value="#2A2A2A"/>
+            <Setter Property="Foreground" Value="#ABABAB"/>
+            <Setter Property="FontFamily" Value="Segoe UI"/>
+            <Setter Property="FontSize"   Value="12"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="BorderBrush" Value="#2B2B2B"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="6">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#2B2B2B"/>
+                                <Setter Property="Foreground" Value="#E7E7E7"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource DialogButton}">
+            <Setter Property="Background" Value="#0078D4"/>
+            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="6">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#026EC1"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <!-- Header -->
+            <RowDefinition Height="*"/>
+            <!-- Content -->
+            <RowDefinition Height="Auto"/>
+            <!-- Footer buttons -->
+        </Grid.RowDefinitions>
+
+        <!-- ── Header ── -->
+        <Border Grid.Row="0"
+                Background="#252526"
+                BorderBrush="#2B2B2B"
+                BorderThickness="0,0,0,1"
+                Padding="20,14">
+            <StackPanel Orientation="Horizontal">
+                <Ellipse Width="7" Height="7" VerticalAlignment="Center" Margin="0,0,10,0" Fill="#0078D4">
+                    <Ellipse.Effect>
+                        <DropShadowEffect Color="#0078D4" BlurRadius="8" ShadowDepth="0"/>
+                    </Ellipse.Effect>
+                </Ellipse>
+                <TextBlock Text="ROUTERUL TĂU"
+                           FontSize="10" FontFamily="Consolas" FontWeight="Bold"
+                           Foreground="#0078D4" VerticalAlignment="Center"/>
+                <TextBlock Text=" · Rețea și standard WiFi"
+                           FontSize="10" FontFamily="Consolas"
+                           Foreground="#8B8B8B" VerticalAlignment="Center"/>
+            </StackPanel>
+        </Border>
+
+        <!-- ── Content ── -->
+        <StackPanel Grid.Row="1" Margin="24,18,24,14">
+
+            <TextBlock FontSize="12" FontFamily="Segoe UI" Foreground="#ABABAB"
+                       TextWrapping="Wrap" Margin="0,0,0,14" LineHeight="18"
+                       Text="Alege rețeaua pe care o emite acest router. Aplicația o folosește ca router actual al rețelei: pentru simulare fără măsurători (predicție), calibrare și optimizare."/>
+
+            <TextBlock Text="REȚEAUA ROUTERULUI" FontSize="8" FontFamily="Consolas"
+                       FontWeight="Bold" Foreground="#8B8B8B" Margin="0,0,0,6"/>
+            <ListBox x:Name="NetworkList"
+                     Background="Transparent" BorderThickness="0" Padding="0"
+                     MaxHeight="280"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     ItemContainerStyle="{StaticResource CardItem}"
+                     SelectionChanged="NetworkList_SelectionChanged"
+                     MouseDoubleClick="NetworkList_MouseDoubleClick">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel>
+                                <TextBlock Text="{Binding Title}" FontSize="12" FontWeight="SemiBold"
+                                           FontFamily="Segoe UI" Foreground="#E7E7E7"/>
+                                <TextBlock Text="{Binding Details}" FontSize="10" FontFamily="Segoe UI"
+                                           Foreground="#ABABAB" TextWrapping="Wrap"/>
+                            </StackPanel>
+                            <TextBlock Grid.Column="1" Text="{Binding SignalText}"
+                                       FontSize="12" FontWeight="Bold" FontFamily="Consolas"
+                                       Foreground="#0078D4" VerticalAlignment="Center" Margin="10,0,0,0"/>
+                        </Grid>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+            <TextBlock x:Name="NoNetworksHint" Visibility="Collapsed"
+                       FontSize="10" FontFamily="Segoe UI" Foreground="#CCA700" TextWrapping="Wrap" Margin="0,2,0,6"
+                       Text="Nicio rețea scanată încă. Scanează (F5) și redeschide dialogul (click dreapta pe router), sau păstrează routerul fără rețea."/>
+
+            <TextBlock Text="STANDARD WIFI" FontSize="8" FontFamily="Consolas"
+                       FontWeight="Bold" Foreground="#8B8B8B" Margin="0,10,0,6"/>
+            <ComboBox x:Name="StandardCombo" Height="30" DisplayMemberPath="Label"/>
+            <TextBlock FontSize="10" FontFamily="Segoe UI" Foreground="#8B8B8B" TextWrapping="Wrap" Margin="0,6,0,0"
+                       Text="Propus din benzile găsite la scanare (Windows nu raportează standardul). WiFi 7 permite simularea tuturor benzilor (MLO)."/>
+        </StackPanel>
+
+        <!-- ── Footer Buttons ── -->
+        <Border Grid.Row="2"
+                Background="#181818"
+                BorderBrush="#2B2B2B"
+                BorderThickness="0,1,0,0"
+                Padding="20,12">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Content="Anulează" Width="100" Height="34" Margin="0,0,8,0"
+                        Style="{StaticResource DialogButton}" Click="Cancel_Click"/>
+                <Button Content="  ✓  Salvează" Width="130" Height="34"
+                        Style="{StaticResource PrimaryButton}" Click="OK_Click"/>
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>
